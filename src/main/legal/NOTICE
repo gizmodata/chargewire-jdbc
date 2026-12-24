@@ -9,7 +9,7 @@ This jar contains the third-party components listed in META-INF/THIRD-PARTY-NOTI
 The notices their distributions carry follow, each as it is in the component's own jar.
 
 ============================================================================
-com.fasterxml.jackson.core:jackson-annotations:2.22
+com.fasterxml.jackson.core:jackson-annotations:2.23
 ============================================================================
 
 # Jackson JSON processor
@@ -35,7 +35,7 @@ in some artifacts (usually source distributions); but is always available
 from the source code management (SCM) system project uses.
 
 ============================================================================
-com.fasterxml.jackson.core:jackson-core:2.22.3
+com.fasterxml.jackson.core:jackson-core:2.23.1
 ============================================================================
 
 # Jackson JSON processor
@@ -82,7 +82,7 @@ Copyright 2018-2020 Raffaello Giulietti
 See Schubfach-LICENSE.
 
 ============================================================================
-com.fasterxml.jackson.core:jackson-databind:2.22.3
+com.fasterxml.jackson.core:jackson-databind:2.23.1
 ============================================================================
 
 # Jackson JSON processor
@@ -108,7 +108,7 @@ in some artifacts (usually source distributions); but is always available
 from the source code management (SCM) system project uses.
 
 ============================================================================
-com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.22.3
+com.fasterxml.jackson.datatype:jackson-datatype-jsr310:2.23.1
 ============================================================================
 
 # Jackson JSON processor
@@ -140,17 +140,17 @@ This product includes software developed at
 The Apache Software Foundation (https://www.apache.org/).
 
 ============================================================================
-commons-io:commons-io:2.20.0
+commons-io:commons-io:2.22.0
 ============================================================================
 
 Apache Commons IO
-Copyright 2002-2025 The Apache Software Foundation
+Copyright 2002-2026 The Apache Software Foundation
 
 This product includes software developed at
 The Apache Software Foundation (https://www.apache.org/).
 
 ============================================================================
-org.apache.arrow:arrow-compression:19.0.0
+org.apache.arrow:arrow-compression:20.0.0
 ============================================================================
 
 Arrow Compression
@@ -161,7 +161,7 @@ This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
 
 ============================================================================
-org.apache.arrow:arrow-format:19.0.0
+org.apache.arrow:arrow-format:20.0.0
 ============================================================================
 
 Arrow Format
@@ -172,7 +172,7 @@ This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
 
 ============================================================================
-org.apache.arrow:arrow-memory-core:19.0.0
+org.apache.arrow:arrow-memory-core:20.0.0
 ============================================================================
 
 Arrow Memory - Core
@@ -183,7 +183,7 @@ This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
 
 ============================================================================
-org.apache.arrow:arrow-memory-unsafe:19.0.0
+org.apache.arrow:arrow-memory-unsafe:20.0.0
 ============================================================================
 
 Arrow Memory - Unsafe
@@ -194,7 +194,7 @@ This product includes software developed at
 The Apache Software Foundation (http://www.apache.org/).
 
 ============================================================================
-org.apache.arrow:arrow-vector:19.0.0
+org.apache.arrow:arrow-vector:20.0.0
 ============================================================================
 
 Arrow Vectors
@@ -215,11 +215,11 @@ This product includes software developed at
 The Apache Software Foundation (https://www.apache.org/).
 
 ============================================================================
-org.apache.commons:commons-lang3:3.18.0
+org.apache.commons:commons-lang3:3.22.0
 ============================================================================
 
 Apache Commons Lang
-Copyright 2001-2025 The Apache Software Foundation
+Copyright 2001-2026 The Apache Software Foundation
 
 This product includes software developed at
 The Apache Software Foundation (https://www.apache.org/).

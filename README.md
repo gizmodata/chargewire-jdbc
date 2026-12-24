@@ -26,7 +26,7 @@ plain HTTP, with results and parameters as Apache Arrow IPC streams. It is gener
 any server that implements the Chargewire spec, and is tested against the reference server,
 `chargewire-duckdb`, and [Hardcharger](https://github.com/gizmodata/hardcharger).
 
-**Driver version: 2.4.0**, for Chargewire protocol 1 (Chargewire specification 2.5.0). It works with
+**Driver version: 2.4.1**, for Chargewire protocol 1 (Chargewire specification 2.5.0). It works with
 servers on either side of the protocol's rename.
 
 - JDBC 4.2 driver, registered with `DriverManager` and `ServiceLoader`
@@ -46,14 +46,14 @@ Maven:
 <dependency>
   <groupId>com.gizmodata</groupId>
   <artifactId>chargewire-jdbc</artifactId>
-  <version>2.4.0</version>
+  <version>2.4.1</version>
 </dependency>
 ```
 
 Gradle:
 
 ```groovy
-implementation 'com.gizmodata:chargewire-jdbc:2.4.0'
+implementation 'com.gizmodata:chargewire-jdbc:2.4.1'
 ```
 
 The artifact is the standalone jar, with Arrow, Jackson and the rest relocated inside it, so it
@@ -467,6 +467,9 @@ change this: `setObject(localDateTime, Types.TIMESTAMP_WITH_TIMEZONE)` still has
 whose rows mix both kinds, each row keeps its own meaning. For such a parameter a
 `java.sql.Timestamp` is a point in time, as `new Timestamp(millis)` makes one and as `getTimestamp`
 returns one: to bind a wall clock, use `LocalDateTime` (`timestamp.toLocalDateTime()`).
+
+An `INTERVAL` parameter takes a `Duration`, a `Period`, a `ChargewireInterval` or text: the ISO 8601
+form `getString` returns (`P1M2DT3.5S`), or any form the server reads (`3 days`).
 
 **Where the server gives a parameter no type, the table above does not apply**: the driver cannot
 tell which kind of column the value is for. DuckDB types a parameter from what it is compared with

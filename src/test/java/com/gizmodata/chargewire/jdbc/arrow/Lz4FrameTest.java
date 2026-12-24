@@ -10,13 +10,13 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.UncheckedIOException;
 import java.nio.channels.Channels;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
-import org.apache.arrow.compression.CommonsCompressionFactory;
 import org.apache.arrow.memory.ArrowBuf;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
@@ -25,6 +25,7 @@ import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.VectorUnloader;
+import org.apache.arrow.vector.compression.AbstractCompressionCodec;
 import org.apache.arrow.vector.compression.CompressionCodec;
 import org.apache.arrow.vector.compression.CompressionUtil;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
@@ -35,6 +36,7 @@ import org.apache.arrow.vector.ipc.message.MessageSerializer;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.apache.commons.compress.compressors.lz4.FramedLZ4CompressorOutputStream;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -341,14 +343,46 @@ class Lz4FrameTest {
   }
 
   /**
-   * Arrow Java writes LZ4 with commons-compress (independent blocks, content checksum) and leaves a
-   * buffer uncompressed when compressing would grow it; both kinds are read.
+   * The LZ4 codec of Arrow Java before 20, compressing only. Arrow 20's own needs {@code
+   * --add-opens=java.base/java.nio=ALL-UNNAMED}, which these tests must do without.
+   */
+  private static final class CommonsCompressLz4 extends AbstractCompressionCodec {
+    @Override
+    public CompressionUtil.CodecType getCodecType() {
+      return CompressionUtil.CodecType.LZ4_FRAME;
+    }
+
+    @Override
+    protected ArrowBuf doCompress(BufferAllocator allocator, ArrowBuf uncompressed) {
+      byte[] plain = new byte[(int) uncompressed.writerIndex()];
+      uncompressed.getBytes(0, plain);
+      ByteArrayOutputStream frame = new ByteArrayOutputStream();
+      try (FramedLZ4CompressorOutputStream out = new FramedLZ4CompressorOutputStream(frame)) {
+        out.write(plain);
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+      ArrowBuf compressed =
+          allocator.buffer(CompressionUtil.SIZE_OF_UNCOMPRESSED_LENGTH + frame.size());
+      compressed.setBytes(CompressionUtil.SIZE_OF_UNCOMPRESSED_LENGTH, frame.toByteArray());
+      compressed.writerIndex(CompressionUtil.SIZE_OF_UNCOMPRESSED_LENGTH + frame.size());
+      return compressed;
+    }
+
+    @Override
+    protected ArrowBuf doDecompress(BufferAllocator allocator, ArrowBuf compressed) {
+      throw new UnsupportedOperationException();
+    }
+  }
+
+  /**
+   * Arrow Java before 20 writes LZ4 with commons-compress (independent blocks, content checksum),
+   * and every version leaves a buffer uncompressed when compressing would grow it; both are read.
    */
   @Test
   void readsArrowJavaStreamsWithUncompressedBuffers() throws IOException {
     ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-    CompressionCodec lz4 =
-        CommonsCompressionFactory.INSTANCE.createCodec(CompressionUtil.CodecType.LZ4_FRAME);
+    CompressionCodec lz4 = new CommonsCompressLz4();
     try (ArrowIpc.HeapWriteChannel out = new ArrowIpc.HeapWriteChannel(Channels.newChannel(bytes));
         VectorSchemaRoot root = VectorSchemaRoot.create(SCHEMA, allocator)) {
       MessageSerializer.serialize(out, SCHEMA, IpcOption.DEFAULT);

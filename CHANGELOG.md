@@ -6,6 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-24
+
+### Fixed
+
+- **An `INTERVAL` parameter refused text**: `setString(1, "3 days")` failed with
+  `Cannot convert 'String' to INTERVAL`, so a tool that edits values as text (DBeaver) could not
+  change an interval. Text is now taken in the ISO 8601 form `getString` returns
+  (`P1Y2M3DT4H5M6.5S`), which DuckDB itself does not read, and any other form goes to the server
+  to read (`3 days`). The same holds for the elements of an `INTERVAL[]` and for batches.
+
+### Changed
+
+- **Dependencies in the jar**: Arrow 20.0.0 (from 19.0.0), Jackson 2.23.1 (from 2.22.3), zstd-jni
+  1.6.0-3 (from 1.5.7-23), commons-io 2.22.0 (from 2.20.0) and commons-lang3 3.22.0 (from 3.18.0).
+  Arrow 20's own LZ4 library (lz4-java) is left out: the driver decodes LZ4 itself. Build: checker-qual
+  4.5.0, Surefire, Failsafe and Enforcer 3.7.0, the source plugin 3.5.0 and Spotless 3.12.0.
+
 ## [2.4.0] - 2026-11-14
 
 ### Added
