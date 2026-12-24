@@ -9,11 +9,12 @@ import org.apache.arrow.vector.compression.CompressionUtil;
 /**
  * Arrow's {@code LZ4_FRAME} buffer compression, decoded by {@link Lz4Frame}.
  *
- * <p>Arrow Java's own LZ4 codec goes through commons-compress streams and decodes at a fraction of
- * the speed, and lz4-java's frame reader refuses the linked blocks Arrow C++ writes. This one
- * copies each compressed buffer to a heap array, decodes it there and copies the result into an
- * Arrow buffer. The heap arrays are kept per thread (softly, so the garbage collector may take
- * them) up to {@link #MAX_CACHED} bytes each.
+ * <p>Arrow Java's own LZ4 codec needs {@code --add-opens=java.base/java.nio=ALL-UNNAMED} (before
+ * Arrow 20 it went through commons-compress streams, at a fraction of the speed), and lz4-java's
+ * frame reader refuses the linked blocks Arrow C++ writes. This one copies each compressed buffer
+ * to a heap array, decodes it there and copies the result into an Arrow buffer. The heap arrays are
+ * kept per thread (softly, so the garbage collector may take them) up to {@link #MAX_CACHED} bytes
+ * each.
  *
  * <p>The driver does not compress uploads, so {@link #compress} is not supported.
  */

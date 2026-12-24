@@ -446,6 +446,55 @@ class TypesIT {
     }
   }
 
+  /** What a client that edits values as text does: write back the text the driver gave, or new. */
+  @Test
+  void intervalsAreWrittenAsText() throws SQLException {
+    try (Connection connection = SharedServer.connect();
+        Statement statement = connection.createStatement()) {
+      statement.execute("CREATE TEMP TABLE spans (id INTEGER, i INTERVAL)");
+      statement.execute("INSERT INTO spans VALUES (1, NULL)");
+      try (PreparedStatement update =
+              connection.prepareStatement("UPDATE spans SET i = ? WHERE id = 1");
+          PreparedStatement find =
+              connection.prepareStatement("SELECT count(*) FROM spans WHERE i = ?")) {
+        for (String literal :
+            List.of(
+                "3 days",
+                "1 year 2 months 3 days 04:05:06.5",
+                "-01:00:00",
+                "1 month -2 days -5 microseconds",
+                "0 days")) {
+          update.setString(1, literal);
+          assertEquals(1, update.executeUpdate(), literal);
+          String iso;
+          Object value;
+          try (ResultSet rows =
+              statement.executeQuery("SELECT i, i = INTERVAL '" + literal + "' FROM spans")) {
+            assertTrue(rows.next());
+            value = rows.getObject(1);
+            iso = rows.getString(1);
+            assertTrue(rows.getBoolean(2), literal + " was stored as " + iso);
+          }
+          statement.execute("UPDATE spans SET i = NULL");
+          update.setString(1, iso);
+          assertEquals(1, update.executeUpdate(), iso);
+          try (ResultSet rows = statement.executeQuery("SELECT i FROM spans")) {
+            assertTrue(rows.next());
+            assertEquals(value, rows.getObject(1), iso);
+          }
+          find.setString(1, iso);
+          try (ResultSet rows = find.executeQuery()) {
+            assertTrue(rows.next());
+            assertEquals(1, rows.getInt(1), iso);
+          }
+        }
+        update.setString(1, "not an interval");
+        SQLException refused = assertThrows(SQLException.class, update::executeUpdate);
+        assertTrue(refused.getMessage().contains("not an interval"), refused.getMessage());
+      }
+    }
+  }
+
   @Test
   void timestampParametersHonourTheCalendar() throws SQLException {
     try (Connection connection = SharedServer.connect();

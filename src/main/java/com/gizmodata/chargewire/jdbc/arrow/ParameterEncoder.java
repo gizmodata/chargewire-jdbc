@@ -30,6 +30,8 @@ import java.util.Arrays;
 import java.util.Calendar;
 import java.util.List;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.BaseFixedWidthVector;
 import org.apache.arrow.vector.BaseVariableWidthVector;
@@ -93,8 +95,9 @@ import org.apache.arrow.vector.types.pojo.Schema;
  * <p>The same goes for the types DuckDB declares in encodings of its own ({@code arrow.opaque}): a
  * HUGEINT, UHUGEINT or BIGNUM parameter takes a number as its decimal text, a BIT its bits as text,
  * a TIME WITH TIME ZONE an {@link OffsetTime} as text with its offset, and the server casts them.
- * {@code arrow.bool8}, DuckDB's BOOLEAN with {@code arrow_lossless_conversion}, is sent as Arrow's
- * own boolean, which servers take where they refuse {@code arrow.bool8}.
+ * An INTERVAL takes text too: the ISO 8601 form this driver prints is read here, any other form by
+ * the server. {@code arrow.bool8}, DuckDB's BOOLEAN with {@code arrow_lossless_conversion}, is sent
+ * as Arrow's own boolean, which servers take where they refuse {@code arrow.bool8}.
  *
  * <p>Internal API.
  */
@@ -104,6 +107,10 @@ public final class ParameterEncoder {
 
   private static final ArrowType NULL = ArrowType.Null.INSTANCE;
   private static final ArrowType UTF8 = ArrowType.Utf8.INSTANCE;
+
+  /** ISO 8601 durations: a sign, the date part, the time part. */
+  private static final Pattern ISO_INTERVAL =
+      Pattern.compile("([-+]?)P(?!$)([^T]*)(?:T(.+))?", Pattern.CASE_INSENSITIVE);
 
   private ParameterEncoder() {}
 
@@ -346,6 +353,7 @@ public final class ParameterEncoder {
       case ZONED:
       case TIME_TZ:
       case TIME:
+      case INTERVAL:
       case OWN:
         return true;
       default:
@@ -723,6 +731,11 @@ public final class ParameterEncoder {
     /** A time of day: an {@link OffsetTime} goes as text, for the server to take or refuse. */
     TIME,
     /**
+     * An interval: sent as declared, or as text when a value is text only the server can read
+     * ({@code 3 days}).
+     */
+    INTERVAL,
+    /**
      * Any other {@code arrow.opaque} type, and a dictionary-encoded one (DuckDB's ENUM), whose
      * dictionary only the server has: the value goes in its own type.
      */
@@ -760,6 +773,10 @@ public final class ParameterEncoder {
       // A fixed-size list (DuckDB's ARRAY) goes as a list, which the server casts to its size.
       return Target.OWN;
     }
+    if (type instanceof ArrowType.Interval
+        && ((ArrowType.Interval) type).getUnit() == IntervalUnit.MONTH_DAY_NANO) {
+      return Target.INTERVAL;
+    }
     return type instanceof ArrowType.Time ? Target.TIME : Target.PLAIN;
   }
 
@@ -782,6 +799,8 @@ public final class ParameterEncoder {
       case TIME_TZ:
       case TIME:
         return timeText(value, calendar);
+      case INTERVAL:
+        return intervalText(value);
       default:
         return toText(value);
     }
@@ -943,6 +962,13 @@ public final class ParameterEncoder {
       case TIME_TZ:
       case TIME:
         return timeField(declared, values);
+      case INTERVAL:
+        for (Value value : values) {
+          if (isText(value.value) && isoInterval(value.value.toString()) == null) {
+            return Field.nullable(declared.getName(), UTF8);
+          }
+        }
+        return declared;
       case OWN:
         return inferField(declared.getName(), values, SqlTypes.isVariant(declared));
       default:
@@ -1589,6 +1615,54 @@ public final class ParameterEncoder {
         throw outOfRange(value, "INTERVAL");
       }
     }
+    if (isText(value)) {
+      ChargewireInterval interval = isoInterval(value.toString());
+      if (interval == null) {
+        throw unparseable(value, "INTERVAL", null);
+      }
+      return interval;
+    }
     throw unparseable(value.getClass().getSimpleName(), "INTERVAL", null);
+  }
+
+  private static boolean isText(Object value) {
+    return value instanceof String || value instanceof Character;
+  }
+
+  /**
+   * The interval of ISO 8601 text ({@code P1Y2M3DT4H5M6.5S}, what {@link
+   * ChargewireInterval#toString()} gives), or {@code null} for any other text. DuckDB does not read
+   * this form, so without this the driver could not take back the text it gives.
+   */
+  private static ChargewireInterval isoInterval(String text) {
+    Matcher matcher = ISO_INTERVAL.matcher(text.trim());
+    if (!matcher.matches()) {
+      return null;
+    }
+    String sign = matcher.group(1);
+    String date = matcher.group(2);
+    String time = matcher.group(3);
+    try {
+      Period period = date.isEmpty() ? Period.ZERO : Period.parse(sign + "P" + date);
+      Duration duration = time == null ? Duration.ZERO : Duration.parse(sign + "PT" + time);
+      return new ChargewireInterval(
+          Math.toIntExact(period.toTotalMonths()), period.getDays(), duration.toNanos());
+    } catch (DateTimeParseException | ArithmeticException e) {
+      return null;
+    }
+  }
+
+  /** An interval as DuckDB reads it; text that is not ISO 8601 as it was given. */
+  private static String intervalText(Object value) throws SQLException {
+    if (isText(value) && isoInterval(value.toString()) == null) {
+      return value.toString();
+    }
+    ChargewireInterval interval = toInterval(value);
+    return interval.months()
+        + " months "
+        + interval.days()
+        + " days "
+        + exactDivide(interval.nanos(), 1_000L, "microsecond")
+        + " microseconds";
   }
 }

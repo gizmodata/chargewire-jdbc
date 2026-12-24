@@ -84,6 +84,7 @@ class BatchesIT {
     put(values, "text json", "{\"a\": 1}");
     put(values, "text uuid", "00112233-4455-6677-8899-aabbccddeeff");
     put(values, "text interval", "3 days");
+    put(values, "text interval, ISO", "P1Y2M3DT4H5M6.5S");
     put(values, "text list", "[1, 2]");
     put(values, "text enum", "happy");
     put(values, "byte[]", new byte[] {1, 2});
@@ -138,6 +139,7 @@ class BatchesIT {
     put(values, "List of String", List.of("sad", "happy"));
     put(values, "List of Boolean", List.of(true, false));
     put(values, "List of UUID", List.of(UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")));
+    put(values, "List of interval text", List.of("3 days", "P1M", java.time.Duration.ofHours(1)));
     put(values, "List of LocalDateTime", List.of(LocalDateTime.of(2026, 1, 15, 12, 34, 56)));
     put(values, "List of Instant", List.of(Instant.parse("2026-01-15T12:34:56Z")));
     put(values, "List, empty", List.of());
@@ -180,6 +182,7 @@ class BatchesIT {
           "TIMESTAMP_NS",
           "TIMESTAMPTZ",
           "INTERVAL",
+          "INTERVAL[]",
           "ENUM('sad', 'ok', 'happy')",
           "INTEGER[]",
           "BIGINT[]",
