@@ -52,11 +52,13 @@ public class ChargewireStatement implements Statement {
   private volatile boolean submitting;
   private int resultPartitions;
   private boolean anyOrder;
+  private String queryTag;
 
   ChargewireStatement(ChargewireConnection connection) {
     this.connection = connection;
     this.resultPartitions = connection.client().config().resultPartitions();
     this.anyOrder = connection.client().config().anyOrder();
+    this.queryTag = connection.queryTag();
   }
 
   /** Submits one statement in a session. */
@@ -72,6 +74,7 @@ public class ChargewireStatement implements Statement {
             connection.client().config().async(),
             resultPartitions,
             anyOrder)
+        .queryTag(queryTag)
         .cancelledWhen(() -> cancelRequested);
   }
 
@@ -166,7 +169,7 @@ public class ChargewireStatement implements Statement {
     }
   }
 
-  private static SQLException failure(StatementDocument document) {
+  static SQLException failure(StatementDocument document) {
     if (document.error() != null) {
       return SqlErrors.toSqlException(document.error());
     }
@@ -570,6 +573,31 @@ public class ChargewireStatement implements Statement {
   public int getResultPartitions() throws SQLException {
     checkOpen();
     return resultPartitions;
+  }
+
+  /**
+   * Sets the tag sent with the statements run afterwards ({@code Chargewire-Query-Tag}, spec §2.5):
+   * a JSON object the server may record with each, so that it can be found in the server's logs or
+   * query history. A new statement has its connection's.
+   *
+   * @param tag a JSON object of at most 4,096 bytes as sent (compact, and in ASCII with other
+   *     characters escaped), or {@code null} or an empty text for none
+   * @throws SQLException if the statement is closed or the tag is not such an object
+   */
+  public void setQueryTag(String tag) throws SQLException {
+    checkOpen();
+    queryTag = QueryTags.normalize(tag);
+  }
+
+  /**
+   * Returns the tag sent with the statement.
+   *
+   * @return the tag as it is sent, or {@code null} for none
+   * @throws SQLException if the statement is closed
+   */
+  public String getQueryTag() throws SQLException {
+    checkOpen();
+    return queryTag;
   }
 
   /**

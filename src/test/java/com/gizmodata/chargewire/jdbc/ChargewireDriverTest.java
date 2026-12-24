@@ -315,7 +315,7 @@ class ChargewireDriverTest {
             + " rather than ignored; the driver's properties for those are authType, user,"
             + " password, token, subjectToken, useEncryption, disableCertificateVerification,"
             + " useSystemTrustStore, tlsRootCerts, trustStore, trustStorePassword,"
-            + " clientCertificate, clientKey",
+            + " clientCertificate, clientKey, tlsServerName, shareSignIn, signInKey",
         error.getMessage());
   }
 
