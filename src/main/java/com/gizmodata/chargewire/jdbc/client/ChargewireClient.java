@@ -16,6 +16,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.sql.SQLException;
 import java.sql.SQLInvalidAuthorizationSpecException;
@@ -65,7 +66,6 @@ public final class ChargewireClient implements AutoCloseable {
   public static final String ARROW_STREAM = "application/vnd.apache.arrow.stream";
 
   private static final String JSON = "application/json";
-  private static final int MAX_ATTEMPTS = 3;
   private static final int MAX_ERROR_BODY = 1 << 20;
 
   /** The most partitions a client may ask for (spec §6.10). */
@@ -140,6 +140,9 @@ public final class ChargewireClient implements AutoCloseable {
   private String accessToken;
   private long tokenRenewAtNanos;
   private boolean tokenExpires;
+
+  /** The token came from another connection's shared browser sign-in. */
+  private volatile boolean tokenReused;
 
   private ChargewireClient(ConnectionConfig config, String userAgent, Duration requestTimeout)
       throws SQLException {
@@ -470,11 +473,72 @@ public final class ChargewireClient implements AutoCloseable {
                   + " authType=password",
               "28000");
         }
-        browserSignIn();
+        if (config.shareSignIn) {
+          boolean[] fresh = new boolean[1];
+          use(SharedSignIns.get(config, this::browserSignIn, fresh));
+          tokenReused = !fresh[0];
+        } else {
+          use(browserSignIn());
+        }
         return;
       default:
         throw new SQLInvalidAuthorizationSpecException(
             "No credentials: set user and password, token, or subjectToken", "28000");
+    }
+  }
+
+  /** Takes the token of a browser sign-in. */
+  private void use(SharedSignIns.Token token) {
+    synchronized (tokenLock) {
+      accessToken = token.value;
+      tokenExpires = !token.lifetime.isZero() && !token.lifetime.isNegative();
+      tokenRenewAtNanos = token.issuedNanos + token.lifetime.toNanos() - TOKEN_MARGIN_NANOS;
+    }
+  }
+
+  /**
+   * Signs in again if the server refused a token that another connection's browser sign-in got
+   * ({@code shareSignIn}): it may have been revoked since, by a stop of the server for one. This
+   * connection has not signed in itself yet, so doing that now is what it would have done without
+   * sharing. For the request that opens a connection's first session.
+   *
+   * @param error the error of that request
+   * @return whether the client has another token now, and the request can be sent again
+   * @throws SQLException if the sign-in fails
+   */
+  public boolean signedInAgain(SQLException error) throws SQLException {
+    if (!tokenReused || !"invalid_token".equals(ChargewireProblem.codeOf(error))) {
+      return false;
+    }
+    signIn();
+    // Whoever signed in now, this connection does not ask the person a second time.
+    tokenReused = false;
+    return true;
+  }
+
+  /**
+   * Returns the access token the connection sends, renewed first when it is about to expire and the
+   * connection can sign in again by itself.
+   *
+   * @return the token, or {@code null} before the client has signed in
+   * @throws SQLException if renewing it fails
+   */
+  public String accessToken() throws SQLException {
+    return signInPending ? null : currentToken();
+  }
+
+  /**
+   * Returns whether a text can be a TLS server name: a host name or an IP address.
+   *
+   * @param name the text
+   * @return {@code true} if it can
+   */
+  public static boolean isTlsServerName(String name) {
+    try {
+      NamedTlsContext.check(name);
+      return true;
+    } catch (IllegalArgumentException e) {
+      return false;
     }
   }
 
@@ -535,7 +599,7 @@ public final class ChargewireClient implements AutoCloseable {
    * Browser sign-in (spec §4.3): creates a flow, shows its authorize URL, and polls with the flow's
    * secret (in the body, never logged) until the person has signed in.
    */
-  private void browserSignIn() throws SQLException {
+  private SharedSignIns.Token browserSignIn() throws SQLException {
     HttpResponse<byte[]> created =
         send(
             () -> postJson(uri("/v1/auth/oauth/flows"), "{}".getBytes(StandardCharsets.UTF_8)),
@@ -596,13 +660,8 @@ public final class ChargewireClient implements AutoCloseable {
         if (token.isEmpty()) {
           throw SqlErrors.protocolError("The browser sign-in completed without an access_token");
         }
-        long expiresIn = doc.path("expires_in").asLong(0);
-        synchronized (tokenLock) {
-          accessToken = token;
-          tokenExpires = expiresIn > 0;
-          tokenRenewAtNanos = now + Duration.ofSeconds(expiresIn).toNanos() - TOKEN_MARGIN_NANOS;
-        }
-        return;
+        return new SharedSignIns.Token(
+            token, Duration.ofSeconds(doc.path("expires_in").asLong(0)), now);
       }
       if ("failed".equals(state)) {
         throw failedFlow(doc.path("error"));
@@ -850,6 +909,7 @@ public final class ChargewireClient implements AutoCloseable {
     final int resultPartitions;
     final boolean anyOrder;
     final BooleanSupplier cancelled;
+    final String queryTag;
 
     /**
      * Creates submit options for a result in one partition.
@@ -872,7 +932,7 @@ public final class ChargewireClient implements AutoCloseable {
      */
     public SubmitOptions(
         long timeoutMillis, boolean async, int resultPartitions, boolean anyOrder) {
-      this(timeoutMillis, async, resultPartitions, anyOrder, null);
+      this(timeoutMillis, async, resultPartitions, anyOrder, null, null);
     }
 
     private SubmitOptions(
@@ -880,12 +940,25 @@ public final class ChargewireClient implements AutoCloseable {
         boolean async,
         int resultPartitions,
         boolean anyOrder,
-        BooleanSupplier cancelled) {
+        BooleanSupplier cancelled,
+        String queryTag) {
       this.timeoutMillis = timeoutMillis;
       this.async = async;
       this.resultPartitions = resultPartitions;
       this.anyOrder = anyOrder;
       this.cancelled = cancelled;
+      this.queryTag = queryTag;
+    }
+
+    /**
+     * Returns these options with a query tag.
+     *
+     * @param queryTag {@code Chargewire-Query-Tag} as it is sent, or {@code null} for none
+     * @return the new options
+     */
+    public SubmitOptions queryTag(String queryTag) {
+      return new SubmitOptions(
+          timeoutMillis, async, resultPartitions, anyOrder, cancelled, queryTag);
     }
 
     /**
@@ -896,7 +969,8 @@ public final class ChargewireClient implements AutoCloseable {
      * @return the new options
      */
     public SubmitOptions cancelledWhen(BooleanSupplier cancelled) {
-      return new SubmitOptions(timeoutMillis, async, resultPartitions, anyOrder, cancelled);
+      return new SubmitOptions(
+          timeoutMillis, async, resultPartitions, anyOrder, cancelled, queryTag);
     }
 
     /**
@@ -1089,6 +1163,9 @@ public final class ChargewireClient implements AutoCloseable {
               if (options.timeoutMillis > 0) {
                 builder.header(
                     dialect.header("Statement-Timeout"), Long.toString(options.timeoutMillis));
+              }
+              if (options.queryTag != null) {
+                builder.header(dialect.header("Query-Tag"), options.queryTag);
               }
               if (config.retainResults != null) {
                 builder.header(dialect.header("Retain-Result"), config.retainResults.toString());
@@ -1311,6 +1388,157 @@ public final class ChargewireClient implements AutoCloseable {
     }
   }
 
+  // ---- Bulk ingest (spec §8) ----
+
+  /**
+   * Uploads a file of Arrow rows, repeating the request as any that is safe to repeat.
+   *
+   * @param sessionId the session
+   * @param target the query parameters; {@code null} values are left out
+   * @param arrowStream a file holding an Arrow IPC stream
+   * @param queryTag {@code Chargewire-Query-Tag} as it is sent, or {@code null}
+   * @return how many rows the server wrote
+   * @throws SQLException on any error
+   */
+  public long ingest(
+      String sessionId, Map<String, String> target, Path arrowStream, String queryTag)
+      throws SQLException {
+    String idempotencyKey = UUID.randomUUID().toString();
+    URI uri = sessionUri(sessionId, "/ingest" + query(target));
+    // Opened per attempt; a file that vanished since is the caller's error, not the connection's.
+    IOException[] unreadable = new IOException[1];
+    try {
+      return ingested(
+          send(
+              () -> {
+                HttpRequest.BodyPublisher body;
+                try {
+                  body = HttpRequest.BodyPublishers.ofFile(arrowStream);
+                } catch (IOException e) {
+                  unreadable[0] = e;
+                  throw new java.io.UncheckedIOException(e);
+                }
+                return ingestRequest(uri, idempotencyKey, queryTag).POST(body);
+              },
+              handlerBytes(),
+              true,
+              true));
+    } catch (java.io.UncheckedIOException e) {
+      if (e.getCause() != unreadable[0]) {
+        throw e;
+      }
+      throw new SQLException("Cannot read the file " + arrowStream, "HY000", e.getCause());
+    }
+  }
+
+  /**
+   * Uploads a stream of Arrow rows, once: with the token the client holds, and not repeated for any
+   * reason, since the stream can't be read again.
+   *
+   * @param sessionId the session
+   * @param target the query parameters; {@code null} values are left out
+   * @param arrowStream an Arrow IPC stream
+   * @param queryTag {@code Chargewire-Query-Tag} as it is sent, or {@code null}
+   * @return how many rows the server wrote
+   * @throws SQLException on any error
+   */
+  public long ingest(
+      String sessionId, Map<String, String> target, InputStream arrowStream, String queryTag)
+      throws SQLException {
+    URI uri = sessionUri(sessionId, "/ingest" + query(target));
+    IOException[] unreadable = new IOException[1];
+    InputStream watched = new WatchedStream(arrowStream, unreadable);
+    try {
+      return ingested(
+          send(
+              () ->
+                  ingestRequest(uri, UUID.randomUUID().toString(), queryTag)
+                      .POST(HttpRequest.BodyPublishers.ofInputStream(() -> watched)),
+              handlerBytes(),
+              false,
+              true,
+              ResumeLimit.NO_RETRY,
+              false));
+    } catch (SQLException e) {
+      if (unreadable[0] == null) {
+        throw e;
+      }
+      SQLException error =
+          new SQLException(
+              "Cannot read the Arrow stream: " + unreadable[0].getMessage(),
+              "HY000",
+              unreadable[0]);
+      error.addSuppressed(e);
+      throw error;
+    }
+  }
+
+  /** Remembers why reading the caller's stream failed: the HTTP client reports only that it did. */
+  private static final class WatchedStream extends java.io.FilterInputStream {
+    private final IOException[] error;
+
+    WatchedStream(InputStream in, IOException[] error) {
+      super(in);
+      this.error = error;
+    }
+
+    @Override
+    public int read() throws IOException {
+      try {
+        return super.read();
+      } catch (IOException e) {
+        error[0] = e;
+        throw e;
+      }
+    }
+
+    @Override
+    public int read(byte[] buffer, int offset, int length) throws IOException {
+      try {
+        return super.read(buffer, offset, length);
+      } catch (IOException e) {
+        error[0] = e;
+        throw e;
+      }
+    }
+  }
+
+  /** Without a timeout: Java's counts the upload as well, which takes as long as its rows do. */
+  private HttpRequest.Builder ingestRequest(URI uri, String idempotencyKey, String queryTag) {
+    HttpRequest.Builder builder =
+        HttpRequest.newBuilder(uri)
+            .header("User-Agent", userAgent)
+            .header("Content-Type", ARROW_STREAM)
+            .header("Idempotency-Key", idempotencyKey);
+    if (queryTag != null) {
+      builder.header(dialect.header("Query-Tag"), queryTag);
+    }
+    return builder;
+  }
+
+  private long ingested(HttpResponse<byte[]> response) throws SQLException {
+    JsonNode rows = json(response, "ingest").path("rows_ingested");
+    if (!rows.isIntegralNumber()) {
+      throw SqlErrors.protocolError("The server's ingest response has no rows_ingested");
+    }
+    return rows.asLong();
+  }
+
+  /** Query parameters with their {@code ?}; {@code null} values are left out. */
+  private static String query(Map<String, String> parameters) {
+    StringBuilder query = new StringBuilder();
+    for (Map.Entry<String, String> parameter : parameters.entrySet()) {
+      if (parameter.getValue() != null) {
+        query
+            .append(query.length() == 0 ? '?' : '&')
+            .append(parameter.getKey())
+            .append('=')
+            .append(encode(parameter.getValue()));
+      }
+    }
+    return query.toString();
+  }
+
   // ---- Metadata (spec §10) ----
 
   /**
@@ -1324,18 +1552,7 @@ public final class ChargewireClient implements AutoCloseable {
    */
   public ArrowResponse metadata(String sessionId, String kind, Map<String, String> parameters)
       throws SQLException {
-    StringBuilder path = new StringBuilder("/metadata/").append(kind);
-    char separator = '?';
-    for (Map.Entry<String, String> parameter : parameters.entrySet()) {
-      if (parameter.getValue() != null) {
-        path.append(separator)
-            .append(parameter.getKey())
-            .append('=')
-            .append(encode(parameter.getValue()));
-        separator = '&';
-      }
-    }
-    URI target = sessionUri(sessionId, path.toString());
+    URI target = sessionUri(sessionId, "/metadata/" + kind + query(parameters));
     HttpResponse<InputStream> response =
         send(
             () -> request(target).header("Accept", ARROW_STREAM).GET(),
@@ -1479,6 +1696,39 @@ public final class ChargewireClient implements AutoCloseable {
     return send(builder, handler, retryable, authenticated, limit, true);
   }
 
+  /** Marks an error of a request an earlier attempt of which the server may have carried out. */
+  private static final class MayHaveRun extends Exception {
+    private static final long serialVersionUID = 1L;
+
+    MayHaveRun(IOException broke) {
+      super("An earlier attempt broke before its answer", broke);
+    }
+  }
+
+  /**
+   * Whether a request runs a statement or loads rows: what must not happen twice. (A commit is
+   * never sent again.)
+   */
+  private static boolean changesData(HttpRequest request) {
+    return request.headers().firstValue("Idempotency-Key").isPresent();
+  }
+
+  /**
+   * Returns whether the request that failed because its session is gone may have run all the same:
+   * an attempt before the one that was answered broke after it was sent.
+   *
+   * @param error a request's error
+   * @return {@code true} if running it again could do its work twice
+   */
+  public static boolean mayHaveRun(SQLException error) {
+    for (Throwable suppressed : error.getSuppressed()) {
+      if (suppressed instanceof MayHaveRun) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * Sends a close or a cancel: with the token the client holds, never signing in before it or after
    * an {@code invalid_token}, and not repeated while the server resumes. A sign-in to close
@@ -1515,6 +1765,8 @@ public final class ChargewireClient implements AutoCloseable {
       boolean mayRenew)
       throws SQLException {
     boolean renewed = false;
+    // The break of an earlier attempt that the server may have received.
+    IOException broke = null;
     // When the first server_resuming answer arrived, and so when the repeats stop.
     long resumeDeadline = 0;
     boolean resuming = false;
@@ -1544,9 +1796,12 @@ public final class ChargewireClient implements AutoCloseable {
         throw new SQLTimeoutException("Timed out waiting for the server's response", "HYT01", e);
       } catch (IOException e) {
         if (retryable
-            && attempt < MAX_ATTEMPTS
+            && attempt < config.maxAttempts
             && !(e instanceof SSLException)
             && tlsAlert(e) == null) {
+          if (!(e instanceof java.net.ConnectException)) {
+            broke = e;
+          }
           pause(attempt);
           continue;
         }
@@ -1560,6 +1815,16 @@ public final class ChargewireClient implements AutoCloseable {
         return response;
       }
       ChargewireProblem problem = readProblem(response);
+      if (broke != null
+          && ("session_not_found".equals(problem.code()) || "session_ended".equals(problem.code()))
+          && changesData(response.request())) {
+        SQLException error = SqlErrors.toSqlException(problem);
+        error.addSuppressed(new MayHaveRun(broke));
+        throw error;
+      }
+      if (status == 401 && config.shareSignIn && "invalid_token".equals(problem.code())) {
+        SharedSignIns.refused(config, heldToken());
+      }
       if (status == 503 && SERVER_RESUMING.equals(problem.code())) {
         Duration resumeTimeout = config.resumeTimeout;
         if (resumeTimeout.isZero() || resumeTimeout.isNegative() || limit.noRetry) {

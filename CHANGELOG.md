@@ -6,6 +6,41 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-24
+
+### Added
+
+- **Bulk ingest** (#15): `connection.unwrap(ChargewireConnection.class).bulkIngest(table).load(...)`
+  loads an Arrow IPC stream from a file or an `InputStream` in one request, with the modes `CREATE`,
+  `APPEND`, `REPLACE` and `CREATE_APPEND`.
+- **Query tags** (#13): the `queryTag` property, and `setQueryTag` on the connection and the
+  statement, send a JSON object with every statement (`Chargewire-Query-Tag`).
+- **Attach to a session** (#17): `sessionId` works in an existing session, `closeSessionOnRelease`
+  (also `setCloseSessionOnRelease`) decides whether closing the connection ends it, and
+  `getAccessToken()` returns the token to attach with.
+- **`tlsServerName`** (#14): the name the server's certificate must be for, also sent as SNI, when
+  it isn't the URL's host.
+- **One browser sign-in for several connections**: `shareSignIn=true`, kept apart by `signInKey`;
+  `ChargewireDriver.forgetSharedSignIns()` signs out.
+- **`sessionReconnect=false`** (#18) closes the connection when the server loses its session,
+  instead of opening a new one.
+- **`SessionSetup`**, for drivers built over this one: statements to run in each new session,
+  replacements included, before anything else.
+
+### Changed
+
+- **A request that is safe to repeat is sent up to 4 times** when the connection breaks, as in the
+  ADBC driver; it was 3. `maxAttempts` (#18) changes it, and `1` turns repeating off.
+
+### Fixed
+
+- **A lost transaction could go unreported.** With autocommit off, when the server had lost the
+  session and opening its replacement failed too, the next call ran in a new session without the
+  `08007` error: a repeated `commit()` returned normally although the transaction's work was gone.
+- **A statement could run twice** when the connection broke before its answer and the session was gone
+  when the driver sent it again (a server restarting at that moment): the driver ran it once more in
+  the new session. It now fails with SQLSTATE `08007` and says that it may have run.
+
 ## [2.4.1] - 2026-12-24
 
 ### Fixed

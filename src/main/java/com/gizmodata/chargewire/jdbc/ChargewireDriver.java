@@ -3,6 +3,7 @@ package com.gizmodata.chargewire.jdbc;
 import com.gizmodata.chargewire.jdbc.client.ChargewireClient;
 import com.gizmodata.chargewire.jdbc.client.ConnectionConfig;
 import com.gizmodata.chargewire.jdbc.client.IpcCompression;
+import com.gizmodata.chargewire.jdbc.client.SharedSignIns;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Path;
@@ -38,6 +39,9 @@ public final class ChargewireDriver implements Driver {
 
   private static final String VERSION = readVersion();
 
+  /** The most {@code maxAttempts} takes: beyond it, a server that is down should be reported. */
+  private static final int MOST_ATTEMPTS = 100;
+
   static {
     try {
       DriverManager.registerDriver(new ChargewireDriver());
@@ -70,6 +74,14 @@ public final class ChargewireDriver implements Driver {
     return VERSION;
   }
 
+  /**
+   * Forgets every browser sign-in this process shares ({@code shareSignIn=true}), for a sign-out:
+   * the next connection signs in again. Open connections keep the token they have.
+   */
+  public static void forgetSharedSignIns() {
+    SharedSignIns.forgetAll();
+  }
+
   static int versionPart(int index) {
     String[] parts = VERSION.split("[.-]");
     try {
@@ -81,6 +93,20 @@ public final class ChargewireDriver implements Driver {
 
   @Override
   public Connection connect(String url, Properties info) throws SQLException {
+    return connect(url, info, null);
+  }
+
+  /**
+   * Connects as {@link #connect(String, Properties)} does, and sets up each session the connection
+   * opens. For drivers built over this one.
+   *
+   * @param url the URL
+   * @param info the connection's properties, or {@code null}
+   * @param setup what to run in each new session, or {@code null} for nothing
+   * @return the connection, or {@code null} if the URL is not this driver's
+   * @throws SQLException if the connection cannot be made, or the setup fails
+   */
+  public Connection connect(String url, Properties info, SessionSetup setup) throws SQLException {
     if (!acceptsURL(url)) {
       return null;
     }
@@ -88,7 +114,7 @@ public final class ChargewireDriver implements Driver {
     List<String> foreign = unknownKeys(parsed, info);
     Map<String, String> properties = merge(parsed, info);
     ConnectionConfig config = config(parsed, properties);
-    ChargewireConnection connection = ChargewireConnection.open(config, url, properties);
+    ChargewireConnection connection = ChargewireConnection.open(config, url, properties, setup);
     for (String key : foreign) {
       connection.addWarning(
           new SQLWarning(
@@ -296,7 +322,23 @@ public final class ChargewireDriver implements Driver {
           command == null || command.isBlank() ? null : command.trim(),
           Duration.ofSeconds(timeout));
     }
+    if (bool(properties, ChargewireProperty.SHARE_SIGN_IN)) {
+      if (!browserSignIn(properties)) {
+        throw new SQLInvalidAuthorizationSpecException(
+            "shareSignIn shares a browser sign-in: it needs authType=oauth_browser", "28000");
+      }
+      builder.shareSignIn(ChargewireProperty.SIGN_IN_KEY.get(properties));
+    } else if (!blank(ChargewireProperty.SIGN_IN_KEY.get(properties))) {
+      throw new SQLInvalidAuthorizationSpecException(
+          "signInKey names a shared sign-in: it needs shareSignIn=true", "28000");
+    }
+    long attempts = number(properties, ChargewireProperty.MAX_ATTEMPTS);
+    if (attempts < 1 || attempts > MOST_ATTEMPTS) {
+      throw invalid(ChargewireProperty.MAX_ATTEMPTS, "a number from 1 to " + MOST_ATTEMPTS);
+    }
     return builder
+        .maxAttempts((int) attempts)
+        .tlsServerName(tlsServerName(properties))
         .clientCertificateGrant(certificateGrant)
         .address(url.host, url.port)
         .basePath(basePath)
@@ -324,6 +366,22 @@ public final class ChargewireDriver implements Driver {
             (int) number(properties, ChargewireProperty.POLL_WAIT))
         .partitions((int) partitions, anyOrder)
         .build();
+  }
+
+  /** The name the certificate must be for ({@code tlsServerName}), or {@code null}. */
+  private static String tlsServerName(Map<String, String> properties) throws SQLException {
+    String name = ChargewireProperty.TLS_SERVER_NAME.get(properties);
+    if (blank(name)) {
+      return null;
+    }
+    if (!bool(properties, ChargewireProperty.USE_ENCRYPTION)) {
+      throw new SQLNonTransientConnectionException(
+          "tlsServerName names a TLS server: it needs useEncryption=true", "08001");
+    }
+    if (!ChargewireClient.isTlsServerName(name)) {
+      throw invalid(ChargewireProperty.TLS_SERVER_NAME, "a host name or an IP address");
+    }
+    return name;
   }
 
   /**

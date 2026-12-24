@@ -53,6 +53,10 @@ public final class ConnectionConfig {
   final int pollWaitSeconds;
   final int resultPartitions;
   final boolean anyOrder;
+  final int maxAttempts;
+  final String tlsServerName;
+  final boolean shareSignIn;
+  final String signInKey;
 
   /**
    * Returns a host name without one final dot: {@code db.example.com.} (fully qualified) names the
@@ -100,6 +104,10 @@ public final class ConnectionConfig {
     this.pollWaitSeconds = builder.pollWaitSeconds;
     this.resultPartitions = builder.resultPartitions;
     this.anyOrder = builder.anyOrder;
+    this.maxAttempts = builder.maxAttempts;
+    this.tlsServerName = builder.tlsServerName;
+    this.shareSignIn = builder.shareSignIn;
+    this.signInKey = builder.signInKey;
   }
 
   /**
@@ -212,6 +220,10 @@ public final class ConnectionConfig {
     private int pollWaitSeconds = 10;
     private int resultPartitions = 32;
     private boolean anyOrder;
+    private int maxAttempts = 4;
+    private String tlsServerName;
+    private boolean shareSignIn;
+    private String signInKey;
 
     /**
      * Sets the host and port.
@@ -381,6 +393,40 @@ public final class ConnectionConfig {
     public Builder partitions(int resultPartitions, boolean anyOrder) {
       this.resultPartitions = resultPartitions;
       this.anyOrder = anyOrder;
+      return this;
+    }
+
+    /**
+     * Sets how many times a request that is safe to repeat is sent when the connection breaks.
+     *
+     * @param maxAttempts the number, the first time included; 1 repeats nothing
+     * @return this builder
+     */
+    public Builder maxAttempts(int maxAttempts) {
+      this.maxAttempts = maxAttempts;
+      return this;
+    }
+
+    /**
+     * Sets the name the server's certificate must be for, also sent as SNI.
+     *
+     * @param tlsServerName a host name or IP address, or {@code null} for the URL's host
+     * @return this builder
+     */
+    public Builder tlsServerName(String tlsServerName) {
+      this.tlsServerName = tlsServerName;
+      return this;
+    }
+
+    /**
+     * Shares the browser sign-in with this process's other connections to the server.
+     *
+     * @param key only connections with the same key share one; {@code null} is a key too
+     * @return this builder
+     */
+    public Builder shareSignIn(String key) {
+      this.shareSignIn = true;
+      this.signInKey = key;
       return this;
     }
 

@@ -6,6 +6,7 @@ import com.gizmodata.chargewire.jdbc.client.ChargewireClient;
 import com.gizmodata.chargewire.jdbc.client.ConnectionConfig;
 import com.gizmodata.chargewire.jdbc.client.ResultStream;
 import com.gizmodata.chargewire.jdbc.client.SqlErrors;
+import com.gizmodata.chargewire.jdbc.client.StatementDocument;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.CallableStatement;
@@ -30,6 +31,7 @@ import java.sql.Struct;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -146,6 +148,21 @@ public final class ChargewireConnection implements Connection {
 
   private volatile int sessionGeneration;
 
+  /** What to run in each session the connection opens, or {@code null}. */
+  private final SessionSetup setup;
+
+  /** The connection works in a session it did not open ({@code sessionId}). */
+  private boolean attached;
+
+  /** Whether a session the server lost is replaced; never one the connection attached to. */
+  private boolean reconnect;
+
+  /** Whether closing the connection ends the session. */
+  private volatile boolean closeSessionOnRelease;
+
+  /** The tag new statements start with, as it is sent, or {@code null}. */
+  private volatile String queryTag;
+
   /** Whether to turn {@link #LOSSLESS_OPTION} on in each session that has the option. */
   private boolean lossless;
 
@@ -200,16 +217,29 @@ public final class ChargewireConnection implements Connection {
   private JsonNode serverInfo;
 
   private ChargewireConnection(
-      ChargewireClient client, String url, Map<String, String> properties, long resultBufferSize) {
+      ChargewireClient client,
+      String url,
+      Map<String, String> properties,
+      long resultBufferSize,
+      SessionSetup setup) {
     this.client = client;
     this.url = url;
     this.properties = properties;
     this.resultBufferSize = resultBufferSize;
+    this.setup = setup;
     this.allocator = ROOT.newChildAllocator("connection", 0, Long.MAX_VALUE);
   }
 
   static ChargewireConnection open(
-      ConnectionConfig config, String url, Map<String, String> properties) throws SQLException {
+      ConnectionConfig config, String url, Map<String, String> properties, SessionSetup setup)
+      throws SQLException {
+    String attachTo = attachTo(properties);
+    boolean reconnect = ChargewireDriver.bool(properties, ChargewireProperty.SESSION_RECONNECT);
+    boolean endSession =
+        ChargewireProperty.CLOSE_SESSION_ON_RELEASE.get(properties) == null
+            ? attachTo == null
+            : ChargewireDriver.bool(properties, ChargewireProperty.CLOSE_SESSION_ON_RELEASE);
+    String queryTag = QueryTags.normalize(ChargewireProperty.QUERY_TAG.get(properties));
     long networkTimeout = ChargewireDriver.number(properties, ChargewireProperty.NETWORK_TIMEOUT);
     long resultBufferSize =
         ChargewireDriver.number(properties, ChargewireProperty.RESULT_BUFFER_SIZE);
@@ -222,14 +252,20 @@ public final class ChargewireConnection implements Connection {
                 + System.getProperty("java.version"),
             networkTimeout > 0 ? Duration.ofMillis(networkTimeout) : null);
     ChargewireConnection connection =
-        new ChargewireConnection(client, url, properties, resultBufferSize);
+        new ChargewireConnection(client, url, properties, resultBufferSize, setup);
     try {
       connection.readOnly = ChargewireDriver.bool(properties, ChargewireProperty.READ_ONLY);
       connection.catalog = ChargewireProperty.CATALOG.get(properties);
       connection.schema = ChargewireProperty.SCHEMA.get(properties);
       connection.lossless =
           ChargewireDriver.bool(properties, ChargewireProperty.ARROW_LOSSLESS_CONVERSION);
-      if (client.signInPending()) {
+      connection.attached = attachTo != null;
+      connection.reconnect = reconnect && attachTo == null;
+      connection.closeSessionOnRelease = endSession;
+      connection.queryTag = queryTag;
+      if (attachTo != null) {
+        connection.attach(attachTo);
+      } else if (client.signInPending()) {
         // A stopped server: a sign-in or a session would start it, so the first work does that.
         connection.sessionPending = true;
         connection.transaction = TransactionState.NONE;
@@ -245,6 +281,78 @@ public final class ChargewireConnection implements Connection {
     }
   }
 
+  /** Reads {@code sessionId}, and refuses what would be set only on a new session. */
+  private static String attachTo(Map<String, String> properties) throws SQLException {
+    String id = ChargewireProperty.SESSION_ID.get(properties);
+    if (id == null) {
+      return null;
+    }
+    // An empty one too: an application that failed to get the id must not work in a new session.
+    // Spec §2.3; anything else would reach another path of the server.
+    if (!id.matches("[A-Za-z0-9._~-]{1,128}") || id.matches("\\.+")) {
+      throw new SQLNonTransientConnectionException(
+          "Invalid value for sessionId: expected a session's id", "08001");
+    }
+    for (ChargewireProperty option :
+        List.of(ChargewireProperty.CATALOG, ChargewireProperty.SCHEMA)) {
+      if (option.get(properties) != null) {
+        throw new SQLNonTransientConnectionException(
+            "sessionId attaches to a session as it is; remove "
+                + option.key()
+                + (option == ChargewireProperty.CATALOG ? " (or the URL's path)" : "")
+                + ", or change it once connected",
+            "08001");
+      }
+    }
+    return id;
+  }
+
+  /**
+   * Works in a session that exists already: reads it, which checks that the server has it for this
+   * user, and takes over its options and its transaction. Nothing is set on it.
+   */
+  private void attach(String id) throws SQLException {
+    if (client.signInPending()) {
+      // Signing in would start the server, which has no sessions from before its stop.
+      throw new SQLNonTransientConnectionException(
+          "Cannot attach to session " + id + ": the server is stopped, which ended its sessions",
+          "08003");
+    }
+    JsonNode session;
+    try {
+      session = client.getSession(id);
+    } catch (SQLException e) {
+      if (!"session_not_found".equals(ChargewireProblem.codeOf(e))) {
+        throw e;
+      }
+      throw new SQLNonTransientConnectionException(
+          "Cannot attach to session "
+              + id
+              + ": the server does not have it for this user (it ended or idled out, it is another"
+              + " user's, or it is on another server instance)",
+          "08003",
+          e);
+    }
+    JsonNode options = session.path("options");
+    if (readOnly && !confirmedReadOnly(options)) {
+      throw new SQLNonTransientConnectionException(
+          "Session "
+              + id
+              + " is not read-only, and readOnly=true would make it so for everyone who uses it, for"
+              + " good; to do that, attach without it and call setReadOnly(true)",
+          "08001");
+    }
+    readOnly = confirmedReadOnly(options);
+    applyOptions(options, null, null);
+    lossless = options.path(LOSSLESS_OPTION).asBoolean(false);
+    autoCommit = options.path("autocommit").asBoolean(true);
+    transaction = TransactionState.of(session);
+    transactionMayBeOpen = transaction != TransactionState.NONE;
+    transactionDirty = !autoCommit;
+    sessionId = id;
+    sessionGeneration++;
+  }
+
   /** Creates a session with the known options, and takes the server's view of them. */
   private void openSession() throws SQLException {
     ObjectNode options = client.newObject();
@@ -258,11 +366,20 @@ public final class ChargewireConnection implements Connection {
     if (readOnly) {
       options.put("read_only", true);
     }
-    JsonNode session = client.createSession(options);
+    JsonNode session;
+    try {
+      session = client.createSession(options);
+    } catch (SQLException e) {
+      if (sessionId != null || !client.signedInAgain(e)) {
+        throw e;
+      }
+      session = client.createSession(options);
+    }
     String id = session.path("session_id").asText(null);
     if (id == null || id.isEmpty()) {
       throw SqlErrors.protocolError("The server's session response has no session_id");
     }
+    boolean setupMayOpenTransaction = false;
     try {
       if (readOnly && !confirmedReadOnly(session.path("options"))) {
         throw SqlErrors.protocolError(
@@ -271,7 +388,8 @@ public final class ChargewireConnection implements Connection {
       readOnly |= confirmedReadOnly(session.path("options"));
       applyOptions(session.path("options"), catalog, schema);
       askForLosslessTypes(id, session.path("options"));
-    } catch (SQLException e) {
+      setupMayOpenTransaction = setUp(id);
+    } catch (SQLException | RuntimeException e) {
       try {
         client.deleteSession(id);
       } catch (SQLException cleanup) {
@@ -283,10 +401,85 @@ public final class ChargewireConnection implements Connection {
     // cannot observe an unconfirmed replacement session.
     sessionId = id;
     sessionGeneration++;
-    transactionMayBeOpen = false;
+    transactionMayBeOpen = setupMayOpenTransaction;
     placeChangedBy = 0;
     settingsChanged = false;
-    transaction = TransactionState.of(session);
+    transaction = setupMayOpenTransaction ? TransactionState.UNKNOWN : TransactionState.of(session);
+    // The setup may have changed the catalog and schema the session opened with.
+    optionsStale = setup != null;
+  }
+
+  /**
+   * Runs the {@link SessionSetup} in a new session.
+   *
+   * @return whether one of its statements may have opened a transaction
+   */
+  private boolean setUp(String id) throws SQLException {
+    if (setup == null) {
+      return false;
+    }
+    SetupSession session = new SetupSession(id);
+    try {
+      setup.apply(session);
+    } catch (SQLException e) {
+      throw new SQLException(
+          "Setting up session " + id + " failed, so the driver ended it: " + e.getMessage(),
+          e.getSQLState(),
+          e.getErrorCode(),
+          e);
+    } finally {
+      session.done = true;
+    }
+    return session.mayOpenTransaction;
+  }
+
+  /** A session its {@link SessionSetup} is working on. */
+  private final class SetupSession implements SessionSetup.NewSession {
+    private final String id;
+    private volatile boolean done;
+    private boolean mayOpenTransaction;
+
+    SetupSession(String id) {
+      this.id = id;
+    }
+
+    @Override
+    public String id() {
+      return id;
+    }
+
+    @Override
+    public void execute(String sql) throws SQLException {
+      if (done) {
+        throw new SQLException("The setup of session " + id + " is over", "HY010");
+      }
+      mayOpenTransaction |= StatementText.read(sql).transaction().mayOpen();
+      StatementDocument document =
+          client
+              .submit(
+                  id,
+                  client.newObject().put("sql", sql),
+                  new ChargewireClient.SubmitOptions(0, true))
+              .document();
+      if (document == null) {
+        throw SqlErrors.protocolError("The server streamed a statement submitted asynchronously");
+      }
+      String statementId = document.statementId();
+      try {
+        if (!document.state().isTerminal()) {
+          document = client.awaitTerminal(id, statementId);
+        }
+        if (document.state() != StatementDocument.State.SUCCEEDED) {
+          throw ChargewireStatement.failure(document);
+        }
+      } finally {
+        try {
+          client.deleteStatement(id, statementId);
+        } catch (SQLException e) {
+          // The session's end frees it too.
+        }
+      }
+    }
   }
 
   /** Whether the connection asks its sessions for exact types ({@code arrowLosslessConversion}). */
@@ -396,9 +589,43 @@ public final class ChargewireConnection implements Connection {
       if (!"session_not_found".equals(code) && !"session_ended".equals(code)) {
         throw e;
       }
+      if (ChargewireClient.mayHaveRun(e)) {
+        throw outcomeUnknown(generation, id, e);
+      }
       recover(generation, e);
       return call.apply(sessionId);
     }
+  }
+
+  /**
+   * The error for a request that may have done its work: the connection broke before its answer,
+   * and when it was sent again, its session was gone, so that the server could no longer tell.
+   * Running it in the new session could do the work twice.
+   */
+  private SQLException outcomeUnknown(int generation, String lost, SQLException cause) {
+    SQLException notReplaced = null;
+    try {
+      recover(generation, cause);
+    } catch (SQLException e) {
+      // What it says of the transaction and the call is for a call that did not run.
+      notReplaced = e;
+    }
+    SQLException error =
+        new SQLNonTransientConnectionException(
+            "The connection broke before the server's answer, and session "
+                + lost
+                + " was gone when the request was sent again, so the driver cannot tell whether it"
+                + " ran. It was not run again. Check what is stored before repeating it"
+                + (autoCommit
+                    ? ""
+                    : "; the uncommitted work of the transaction it was part of is gone")
+                + (closed ? "; the connection is closed" : ""),
+            closed ? "08003" : "08007",
+            cause);
+    if (notReplaced != null) {
+      error.addSuppressed(notReplaced);
+    }
+    return error;
   }
 
   /**
@@ -414,6 +641,24 @@ public final class ChargewireConnection implements Connection {
       ChargewireProblem problem = ChargewireProblem.of(cause);
       String lost = sessionId;
       String reason = problem.reason();
+      if (!reconnect) {
+        // Unusable from now on; close() still releases what the connection holds.
+        ended = true;
+        closed = true;
+        throw new SQLNonTransientConnectionException(
+            "The server no longer has session "
+                + lost
+                + " ("
+                + problem.code()
+                + (reason == null ? "" : ": " + reason)
+                + "), and "
+                + (attached
+                    ? "a session the connection attached to is never replaced"
+                    : "sessionReconnect=false")
+                + "; the connection is closed, and an open transaction's work is gone",
+            "08003",
+            cause);
+      }
       boolean idleInTransaction = false;
       if ("session_ended".equals(problem.code())) {
         if (IDLE_IN_TRANSACTION.equals(reason)) {
@@ -444,8 +689,9 @@ public final class ChargewireConnection implements Connection {
       // restored), or a USE whose catalog and schema the driver has not read back fresh.
       boolean lostSettings = settingsChanged;
       boolean lostPlace = placeChangedBy != 0;
-      transactionDirty = false;
       openSession();
+      // Only now: when that failed, the next call must still find that a transaction was lost.
+      transactionDirty = false;
       addWarning(
           new SQLWarning(
               "The server no longer had session "
@@ -594,6 +840,47 @@ public final class ChargewireConnection implements Connection {
     }
   }
 
+  /** Signs in and opens the session if a connection to a stopped server has not yet. */
+  void startSession() throws SQLException {
+    checkOpen();
+    startSessionIfPending();
+  }
+
+  /** Runs a bulk ingest that may be sent again, in a replacement session too. */
+  long ingest(SessionCall<Long> upload) throws SQLException {
+    String[] sentTo = new String[1];
+    try {
+      return withSession(
+          id -> {
+            sentTo[0] = id;
+            return upload.apply(id);
+          });
+    } finally {
+      if (sentTo[0] != null && sentTo[0].equals(sessionId)) {
+        statementRan(StatementText.Reading.NOTHING);
+      }
+    }
+  }
+
+  /**
+   * Runs a bulk ingest that can be sent only once: first reads the session, so that a lost one is
+   * replaced and an old token renewed before the upload starts.
+   */
+  long ingestOnce(SessionCall<Long> upload) throws SQLException {
+    client.accessToken();
+    withSession(client::getSession);
+    String id = sessionId;
+    try {
+      return upload.apply(id);
+    } finally {
+      statementRan(StatementText.Reading.NOTHING);
+    }
+  }
+
+  String queryTag() {
+    return queryTag;
+  }
+
   ChargewireClient client() {
     return client;
   }
@@ -619,6 +906,83 @@ public final class ChargewireConnection implements Connection {
    */
   public String getSessionId() {
     return sessionId;
+  }
+
+  /**
+   * Returns the access token the connection sends, renewed first when it is about to expire and the
+   * connection can do that by itself: for another connection to attach to this one's session with
+   * ({@code sessionId} and {@code token}).
+   *
+   * <p>It is a secret: whoever has it acts as this user until it expires. Never log it, and store
+   * it only encrypted.
+   *
+   * @return the token, or {@code null} on a connection to a stopped server that has not done any
+   *     work yet
+   * @throws SQLException if the connection is closed or renewing the token fails
+   */
+  public String getAccessToken() throws SQLException {
+    checkOpen();
+    return client.accessToken();
+  }
+
+  /**
+   * Sets whether closing the connection ends its session on the server. A session that is left
+   * keeps its open transaction, temporary tables and settings until someone attaches to it ({@code
+   * sessionId}) and closes it, or it idles out. The {@code closeSessionOnRelease} property sets it
+   * too.
+   *
+   * @param end {@code true} to end the session with the connection
+   * @throws SQLException if the connection is closed
+   */
+  public void setCloseSessionOnRelease(boolean end) throws SQLException {
+    checkOpen();
+    closeSessionOnRelease = end;
+  }
+
+  /**
+   * Returns whether closing the connection ends its session on the server.
+   *
+   * @return {@code true} unless changed, but {@code false} for a session it attached to
+   */
+  public boolean isCloseSessionOnRelease() {
+    return closeSessionOnRelease;
+  }
+
+  /**
+   * Sets the tag the connection's bulk ingests and the statements it creates from now on are sent
+   * with ({@code Chargewire-Query-Tag}, spec §2.5); see {@link
+   * ChargewireStatement#setQueryTag(String)}. The {@code queryTag} property sets it too.
+   *
+   * @param tag a JSON object of at most 4,096 bytes as sent, or {@code null} or an empty text for
+   *     none
+   * @throws SQLException if the connection is closed or the tag is not such an object
+   */
+  public void setQueryTag(String tag) throws SQLException {
+    checkOpen();
+    queryTag = QueryTags.normalize(tag);
+  }
+
+  /**
+   * Returns the tag the connection's bulk ingests and new statements are sent with.
+   *
+   * @return the tag as it is sent, or {@code null} for none
+   * @throws SQLException if the connection is closed
+   */
+  public String getQueryTag() throws SQLException {
+    checkOpen();
+    return queryTag;
+  }
+
+  /**
+   * Starts a bulk ingest: rows from an Arrow IPC stream into a table (spec §8).
+   *
+   * @param table the table's name, as it is (not a quoted or qualified SQL name)
+   * @return the ingest, to configure and load
+   * @throws SQLException if the connection is closed or there is no name
+   */
+  public BulkIngest bulkIngest(String table) throws SQLException {
+    checkOpen();
+    return new BulkIngest(this, table);
   }
 
   String url() {
@@ -1136,6 +1500,9 @@ public final class ChargewireConnection implements Connection {
    * there, by the same rule as {@link #recover(int, SQLException)}.
    */
   private boolean nextStatementCanReplaceSession(SQLException error) {
+    if (!reconnect) {
+      return false;
+    }
     ChargewireProblem problem = ChargewireProblem.of(error);
     if (problem == null) {
       // No answer from the server: not valid, as before.
@@ -1173,14 +1540,16 @@ public final class ChargewireConnection implements Connection {
       return;
     }
     released = true;
-    closing = true;
+    boolean endSession = closeSessionOnRelease;
+    // Only the session's end frees what its statements hold; in one that stays, each frees its own.
+    closing = endSession;
     closeStatements();
     for (ChargewireResultSet result : metadataResults) {
       result.close();
     }
     closed = true;
     try {
-      if (sessionId != null && !ended) {
+      if (endSession && sessionId != null && !ended) {
         client.deleteSession(sessionId);
       }
     } catch (SQLException e) {

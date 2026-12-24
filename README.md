@@ -26,7 +26,7 @@ plain HTTP, with results and parameters as Apache Arrow IPC streams. It is gener
 any server that implements the Chargewire spec, and is tested against the reference server,
 `chargewire-duckdb`, and [Hardcharger](https://github.com/gizmodata/hardcharger).
 
-**Driver version: 2.4.1**, for Chargewire protocol 1 (Chargewire specification 2.5.0). It works with
+**Driver version: 2.5.0**, for Chargewire protocol 1 (Chargewire specification 2.5.0). It works with
 servers on either side of the protocol's rename.
 
 - JDBC 4.2 driver, registered with `DriverManager` and `ServiceLoader`
@@ -46,14 +46,14 @@ Maven:
 <dependency>
   <groupId>com.gizmodata</groupId>
   <artifactId>chargewire-jdbc</artifactId>
-  <version>2.4.1</version>
+  <version>2.5.0</version>
 </dependency>
 ```
 
 Gradle:
 
 ```groovy
-implementation 'com.gizmodata:chargewire-jdbc:2.4.1'
+implementation 'com.gizmodata:chargewire-jdbc:2.5.0'
 ```
 
 The artifact is the standalone jar, with Arrow, Jackson and the rest relocated inside it, so it
@@ -115,6 +115,8 @@ For a local server without TLS, add `useEncryption=false`.
 | `authType` | `password` | `client_certificate` (alias `mtls`): sign in with the mutual-TLS client certificate (`clientCertificate`, `clientKey`) and no password, on servers with the `mtls_identity` capability (spec §4.4). The server binds the token to the certificate; the driver renews it with the certificate. Refused with SQLSTATE 28000 without a certificate, without TLS, or beside `user`, `password`, `token` or `subjectToken`. `oauth_browser` (alias `external`): browser sign-in (spec §4.3), see [Browser sign-in](#-browser-sign-in) |
 | `oauthBrowser` | the desktop's | With `authType=oauth_browser`: the command that opens the sign-in page, given its URL as the last argument (split on spaces, no shell); `none` prints the URL to standard error. Default: `java.awt.Desktop`, else `open`/`xdg-open`/`rundll32`, else the URL is printed |
 | `oauthTimeout` | `300` | With `authType=oauth_browser`: seconds to wait for the person to sign in |
+| `shareSignIn` | `false` | With `authType=oauth_browser`: one browser sign-in for all of this process's connections to the server, see [Browser sign-in](#-browser-sign-in) |
+| `signInKey` | | With `shareSignIn=true`: only connections with the same key share a sign-in |
 | `catalog`, `schema` | server's | The session's initial catalog (also the URL path) and schema |
 | `useEncryption` | `true` | `false` for plain HTTP (loopback and test servers) |
 | `tlsRootCerts` | | PEM file of extra CA certificates to trust |
@@ -122,9 +124,15 @@ For a local server without TLS, add `useEncryption=false`.
 | `useSystemTrustStore` | `true` | Trust the JDK's CAs and, where the JDK can read them, the macOS keychain's or Windows' |
 | `clientCertificate`, `clientKey` | | PEM certificate and key (PKCS#8, PKCS#1 RSA or SEC1 EC, unencrypted) for mutual TLS |
 | `disableCertificateVerification` | `false` | Accept any certificate and host name. **Development only.** |
+| `tlsServerName` | the URL's host | The host name or IP address the server's certificate must be for, when you connect through a tunnel, a port forward or an address. A host name is also sent as SNI. It replaces the URL's host in the check: a certificate for the URL's host alone is refused. It holds for every connection the driver opens, partitions on other servers included |
+| `sessionId` | | Work in an existing session instead of opening one, see [Sessions](#-sessions) |
+| `closeSessionOnRelease` | `true`; `false` with `sessionId` | Whether closing the connection ends its session on the server |
+| `sessionReconnect` | `true` | `false`: when the server loses the session, close the connection instead of opening a new session |
+| `queryTag` | | A JSON object sent with every statement, which the server may record, see [Query tags](#-query-tags) |
 | `basePath` | `/chargewire` | Where the server mounts the protocol |
 | `connectTimeout` | `30000` | Milliseconds to connect, and to wait for discovery's answer while connecting (other requests wait at least 30 s; see [A server that is resuming](#-a-server-that-is-resuming)); `0` waits forever |
 | `networkTimeout` | `0` | Milliseconds to wait for each response's headers, at least 30 s but for discovery (also `Connection.setNetworkTimeout`, whose value `getNetworkTimeout` returns unchanged) |
+| `maxAttempts` | `4` | How many times a request that is safe to repeat is sent when the connection breaks before its answer, the first included (1 to 100; 1: never repeated) |
 | `resumeTimeout` | `600` | Seconds to keep repeating a request while the server answers `server_resuming` (a stopped server starting again); `0` reports the first such answer at once |
 | `async` | `false` | Submit with `respond-async`, long-poll, then fetch: no request stays open for a whole query |
 | `pollWait` | `10` | Seconds each status long-poll may wait on the server |
@@ -271,10 +279,87 @@ signs in as one user must not sign in as another.
   double quote is quoted (`"sales.payroll"` is a top-level schema of that name).
 
 Every request that creates a statement carries an `Idempotency-Key`, so retrying one whose response
-was lost cannot run it twice. A token the server refuses (`invalid_token`) is renewed once with the
+was lost cannot run it twice. If the session is gone as well when it is retried (the server
+restarted just then), nobody can tell whether the statement ran: the driver does not run it again,
+and fails with a `SQLNonTransientConnectionException`, SQLSTATE `08007`, that says so. A token the server refuses (`invalid_token`) is renewed once with the
 connection's credential, unless the server says it was revoked or its credentials changed or were
 dropped (`token_revoked`, `credentials_changed`, `principal_dropped`): signing in again would not
 help, so that error reaches the application with its reason.
+
+## 📥 Bulk ingest
+
+`bulkIngest` loads an Arrow IPC stream into a table in one request, on servers with the `ingest`
+capability. It is far faster than a batch of `INSERT`s: 200,000 rows of an integer and a text took
+12 ms, and 19 s with `executeBatch()`, against Hardcharger 2.15.2 on the same machine.
+
+```java
+long rows = connection.unwrap(ChargewireConnection.class)
+    .bulkIngest("orders")
+    .mode(BulkIngest.Mode.APPEND)
+    .load(Path.of("orders.arrows"));
+```
+
+- The input is the Arrow *streaming* format, as any Arrow library writes it, not the file format
+  with a footer. The driver's own Arrow classes are relocated inside its jar, so your application
+  can use any Arrow version.
+- `mode` is `CREATE` (fails if the table exists), `APPEND` (fails if it doesn't), `REPLACE` or
+  `CREATE_APPEND` (the default). `catalog`, `schema` and `temporary(true)` say where the table is.
+- The server writes all of the rows or none, in the connection's transaction when one is open.
+- `load(Path)` sends the file again when the connection breaks, the token expired or the server is
+  starting again, and never loads its rows twice: if the session is gone too, so that the server
+  can't tell whether they were written, it fails with SQLSTATE `08007`. `load(InputStream)` can read its stream only once,
+  so it checks the session first and then sends it once; repeating a failed one is up to you.
+- `networkTimeout` does not apply to an ingest, since it would count the upload. Interrupt the
+  thread to give up on one.
+
+## 🧷 Sessions
+
+A connection opens a session on the server and ends it when it closes. To hand a session, with its
+open transaction, temporary tables and settings, to another connection or process:
+
+```java
+String sessionId;
+String token;
+try (ChargewireConnection first =
+    DriverManager.getConnection(url, properties).unwrap(ChargewireConnection.class)) {
+  first.setCloseSessionOnRelease(false);
+  sessionId = first.getSessionId();
+  token = first.getAccessToken();
+}
+Properties attach = new Properties();
+attach.setProperty("sessionId", sessionId);
+attach.setProperty("token", token);
+Connection second = DriverManager.getConnection(url, attach);
+```
+
+- Only the session's owner can attach to it, so sign in as the same user, or pass the token on as
+  above. **The token is a secret**: whoever has it acts as that user until it expires. Don't log it.
+- Attaching changes nothing in the session: `catalog` and `schema` beside `sessionId` are refused,
+  and so is `readOnly=true` when the session is not read-only already.
+- Closing an attached connection leaves the session (`closeSessionOnRelease=true` ends it). A
+  session nobody uses idles out on the server.
+- The driver never replaces a session it attached to. When the server no longer has it, the
+  connection closes with SQLSTATE `08003`; `sessionReconnect=false` gives the same behaviour to a
+  session the connection opened itself.
+
+A driver built over this one can set up every session, replacements included, before anything else
+runs there: `new ChargewireDriver().connect(url, properties, session -> session.execute("SET ..."))`
+(`SessionSetup`).
+
+## 🏷️ Query tags
+
+A query tag is a JSON object that goes with every statement and bulk ingest
+(`Chargewire-Query-Tag`, spec §2.5), so that a server that records it can say which job a query
+came from. Set it for a connection (the `queryTag` property or `setQueryTag`), or for one statement:
+
+```java
+connection.unwrap(ChargewireConnection.class).setQueryTag("{\"job\": \"nightly\"}");
+statement.unwrap(ChargewireStatement.class).setQueryTag("{\"job\": \"nightly\", \"step\": 2}");
+```
+
+A statement takes its connection's tag when it is created. A tag is at most 4,096 bytes as sent
+(without white space, characters outside ASCII escaped); anything but a JSON object is refused
+before it is sent.
 
 ## ⏳ A server that is resuming
 
@@ -562,7 +647,7 @@ access-control rules still apply.
 Generated keys (use `INSERT ... RETURNING`), savepoints, stored procedure calls, scrollable or
 updatable result sets, named cursors, `Array.getResultSet`, struct parameters, and index metadata
 (Chargewire has no index endpoint, so `getIndexInfo` is empty). `getTypeInfo` is empty on servers
-without the `type-info` endpoint. Bulk ingest (`POST .../ingest`) has no JDBC API.
+without the `type-info` endpoint.
 
 ## 🆕 Running on newer JDKs
 
@@ -595,6 +680,15 @@ the server couldn't reach is SQLSTATE 08004; a flow that expired or was already 
 A server without the capability is refused before any browser opens. The access token is not
 renewed by itself: when it expires, connect again. `user`, `password`, `token` and `subjectToken`
 can't be given beside it.
+
+Each connection signs in for itself, so a pool would open a browser page per connection. With
+`shareSignIn=true`, this process's connections share one sign-in when their server, their TLS
+settings and their `signInKey` are the same: the first signs in and the others wait for it. The
+token stays in memory. It is handed to new connections until a minute before it expires (a
+quarter of its lifetime, when that is shorter), and dropped when the server refuses it, after which
+the next connection signs in once more. `ChargewireDriver.forgetSharedSignIns()` drops it at once,
+for a sign-out. In an application that serves several people, give each their own `signInKey`:
+connections that share a sign-in act as the same person.
 
 ## ✅ Testing
 

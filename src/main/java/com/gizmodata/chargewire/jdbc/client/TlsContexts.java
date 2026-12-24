@@ -54,7 +54,9 @@ final class TlsContexts {
     }
     SSLContext context = SSLContext.getInstance("TLS");
     context.init(keyManagers, trustManagers, null);
-    return context;
+    return config.tlsServerName == null
+        ? context
+        : NamedTlsContext.wrap(context, config.tlsServerName);
   }
 
   private static TrustManager[] trustManagers(ConnectionConfig config)

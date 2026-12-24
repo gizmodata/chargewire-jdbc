@@ -90,6 +90,11 @@ final class RawChargewire {
    * first record batch has: the server's batch size.
    */
   long firstBatchRows(String sql) throws IOException, InterruptedException {
+    return firstBatchRows(arrowStream(sql));
+  }
+
+  /** Runs a query in a session of its own and returns its result as an Arrow IPC stream. */
+  byte[] arrowStream(String sql) throws IOException, InterruptedException {
     String session = createSession();
     try {
       HttpResponse<byte[]> response =
@@ -108,7 +113,7 @@ final class RawChargewire {
       if (response.statusCode() != 200) {
         throw new IllegalStateException("Status " + response.statusCode());
       }
-      return firstBatchRows(response.body());
+      return response.body();
     } finally {
       deleteSession(session);
     }

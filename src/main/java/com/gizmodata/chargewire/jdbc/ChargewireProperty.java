@@ -75,12 +75,59 @@ public enum ChargewireProperty {
   CLIENT_CERTIFICATE("clientCertificate", null, "PEM client certificate for mutual TLS"),
   /** The PEM private key (PKCS#8, or PKCS#1 for RSA) of {@link #CLIENT_CERTIFICATE}. */
   CLIENT_KEY("clientKey", null, "PEM private key (PKCS#8 or PKCS#1) for mutual TLS"),
+  /**
+   * The name (or IP address) the server's certificate must be for, when it is not the URL's host: a
+   * tunnel, a port forward, an address. It is also sent as the TLS server name (SNI), on every
+   * connection the driver opens. A certificate for the URL's host alone is then refused.
+   */
+  TLS_SERVER_NAME(
+      "tlsServerName",
+      null,
+      "Name to check the server's certificate against and send as SNI, instead of the URL's host"),
+  /**
+   * For {@code authType=oauth_browser}: use one browser sign-in for this process's connections to
+   * the same server with the same TLS settings and the same {@link #SIGN_IN_KEY}. The first
+   * connection signs in and the others wait for it; {@link ChargewireDriver#forgetSharedSignIns()}
+   * signs out.
+   */
+  SHARE_SIGN_IN(
+      "shareSignIn",
+      "false",
+      "Share one browser sign-in among this process's connections to the same server"),
+  /** With {@link #SHARE_SIGN_IN}: only connections with the same key share a sign-in. */
+  SIGN_IN_KEY("signInKey", null, "With shareSignIn: names the shared sign-in, to keep two apart"),
   /** The session's initial catalog (also the URL path). */
   CATALOG("catalog", null, "Initial catalog"),
   /** The session's initial schema. */
   SCHEMA("schema", null, "Initial schema"),
   /** Request a server-enforced, one-way read-only session from creation. */
   READ_ONLY("readOnly", "false", "Require a server-enforced read-only session"),
+  /**
+   * The id of an existing session to work in, instead of opening one: in its open transaction, with
+   * its temporary tables and settings. The connection must sign in as the session's owner, usually
+   * with {@link #TOKEN} set to its creator's {@link ChargewireConnection#getAccessToken()}. The
+   * driver never replaces such a session when the server loses it.
+   */
+  SESSION_ID("sessionId", null, "Id of an existing session to attach to, instead of opening one"),
+  /**
+   * Whether closing the connection ends its session on the server. Unset, it ends a session the
+   * connection opened and leaves one it attached to ({@link #SESSION_ID}).
+   */
+  CLOSE_SESSION_ON_RELEASE(
+      "closeSessionOnRelease",
+      null,
+      "true or false: whether closing the connection ends its session (default: unless attached)"),
+  /** Whether a session the server lost is replaced by a new one. */
+  SESSION_RECONNECT(
+      "sessionReconnect",
+      "true",
+      "Replace a session the server lost; false: the connection is closed instead"),
+  /**
+   * A JSON object sent with every statement and bulk ingest, which the server may record ({@code
+   * Chargewire-Query-Tag}, spec §2.5); {@link ChargewireConnection#setQueryTag(String)} and {@link
+   * ChargewireStatement#setQueryTag(String)} change it.
+   */
+  QUERY_TAG("queryTag", null, "JSON object the server may record with every statement"),
   /** Where the server mounts the protocol. */
   BASE_PATH("basePath", "/chargewire", "Path the server mounts Chargewire under"),
   /** Milliseconds to wait for a TCP and TLS connection. */
@@ -90,6 +137,14 @@ public enum ChargewireProperty {
    * waits at least 30 s, because a resuming server may hold an answer for up to 25 s.
    */
   NETWORK_TIMEOUT("networkTimeout", "0", "Response timeout in milliseconds (0: none)"),
+  /**
+   * How many times a request that is safe to repeat is sent when the connection breaks before its
+   * answer, the first included; {@code 1} never repeats one.
+   */
+  MAX_ATTEMPTS(
+      "maxAttempts",
+      "4",
+      "Times to send a request that is safe to repeat when the connection breaks (1: no retry)"),
   /**
    * Seconds to keep repeating a request the server answers with {@code server_resuming} (a stopped
    * server starting again), each time after the answer's {@code Retry-After}; {@code 0} reports the
@@ -230,7 +285,10 @@ public enum ChargewireProperty {
           TRUST_STORE,
           TRUST_STORE_PASSWORD,
           CLIENT_CERTIFICATE,
-          CLIENT_KEY);
+          CLIENT_KEY,
+          TLS_SERVER_NAME,
+          SHARE_SIGN_IN,
+          SIGN_IN_KEY);
 
   /**
    * Parts of other drivers' names for TLS and sign-in settings ({@code sslmode}, {@code useSSL}).
@@ -364,7 +422,10 @@ public enum ChargewireProperty {
     DriverPropertyInfo info = new DriverPropertyInfo(key, get(lowerCaseProperties));
     info.description = description;
     info.required = false;
-    if ("true".equals(defaultValue) || "false".equals(defaultValue) || this == RETAIN_RESULTS) {
+    if ("true".equals(defaultValue)
+        || "false".equals(defaultValue)
+        || this == RETAIN_RESULTS
+        || this == CLOSE_SESSION_ON_RELEASE) {
       info.choices = new String[] {"true", "false"};
     } else if (this == IPC_COMPRESSION) {
       info.choices = IpcCompression.SETTINGS.clone();
