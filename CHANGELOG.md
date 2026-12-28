@@ -6,6 +6,19 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-28
+
+### Changed
+
+- **A server certificate the driver refuses is explained**: the error says whether the certificate
+  is not trusted (and to set `tlsRootCerts`), has expired, is not valid yet, or is for another name
+  (and to set `tlsServerName`). Tools that show only the innermost cause, such as DBeaver, showed
+  Java's fragment alone: `Signature does not match.` or `NotAfter: Sun Dec 27 15:29:29 EST 2026`.
+- **Java's exception for a TLS failure is attached as suppressed** (`getSuppressed()`), and
+  `getCause()` is now `null`, so that those tools show the driver's message. The type
+  (`SQLNonTransientConnectionException`), the SQLSTATE (`08001`) and the start of the message
+  (`TLS failure with`) are the same.
+
 ## [2.5.0] - 2026-12-24
 
 ### Added
