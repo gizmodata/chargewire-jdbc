@@ -180,7 +180,8 @@ public final class SqlErrors {
     SQLException error = new SQLNonTransientConnectionException(problem.message(), "08P01");
     ChargewireProblemException carrier = new ChargewireProblemException(problem);
     if (cause != null) {
-      carrier.initCause(cause);
+      // Not the carrier's cause: tools that show the innermost cause then show this message.
+      carrier.addSuppressed(cause);
     }
     error.initCause(carrier);
     return error;

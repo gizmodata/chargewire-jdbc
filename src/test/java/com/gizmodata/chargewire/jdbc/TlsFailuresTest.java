@@ -20,13 +20,16 @@ import java.security.KeyStore;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.SQLNonTransientConnectionException;
+import java.sql.SQLTimeoutException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLException;
+import javax.net.ssl.SSLSocket;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -102,7 +105,7 @@ class TlsFailuresTest {
   }
 
   @Test
-  void anyOtherTlsFailureKeepsJavasMessage() throws Exception {
+  void aServerWithoutTlsIsNotACertificateProblem() throws Exception {
     // A server without TLS that answers at once.
     try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
       Thread answers =
@@ -127,6 +130,77 @@ class TlsFailuresTest {
       String message = refusal(server.getLocalPort(), "127.0.0.1", null, null);
       assertTrue(message.startsWith("TLS failure with https://127.0.0.1:"), message);
       assertFalse(message.contains("certificate"), message);
+    }
+  }
+
+  @Test
+  void aBrowserSignInWhoseServerStopsAnsweringTimesOut() throws Exception {
+    // Answers discovery and the flow, then accepts connections without a TLS handshake.
+    SSLContext tls = context(selfSigned("server", "localhost", "-1d", 30));
+    try (ServerSocket server = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+      List<Socket> held = Collections.synchronizedList(new ArrayList<>());
+      Thread answers =
+          new Thread(
+              () -> {
+                boolean flow = false;
+                while (!server.isClosed()) {
+                  try {
+                    Socket raw = server.accept();
+                    held.add(raw);
+                    if (flow) {
+                      continue;
+                    }
+                    SSLSocket socket =
+                        (SSLSocket)
+                            tls.getSocketFactory().createSocket(raw, null, raw.getPort(), true);
+                    socket.setUseClientMode(false);
+                    byte[] request = new byte[8192];
+                    int read = socket.getInputStream().read(request);
+                    if (read < 0) {
+                      continue;
+                    }
+                    flow = request[0] == 'P';
+                    String body =
+                        flow
+                            ? "{\"flow_id\":\"f\",\"poll_secret\":\"s\","
+                                + "\"authorize_url\":\"https://idp.invalid/\"}"
+                            : "{\"protocol\":\"chargewire\",\"protocol_versions\":[\"1\"],"
+                                + "\"capabilities\":[\"oauth_browser\"],"
+                                + "\"auth\":{\"oauth_browser\":{\"provider\":\"p\"}}}";
+                    socket
+                        .getOutputStream()
+                        .write(
+                            ("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                                    + "Connection: close\r\nContent-Length: "
+                                    + body.length()
+                                    + "\r\n\r\n"
+                                    + body)
+                                .getBytes(StandardCharsets.US_ASCII));
+                    socket.close();
+                  } catch (IOException e) {
+                    // The client went away, or the test is over.
+                  }
+                }
+              });
+      answers.setDaemon(true);
+      answers.start();
+      Properties properties = new Properties();
+      properties.setProperty("disableCertificateVerification", "true");
+      properties.setProperty("authType", "oauth_browser");
+      properties.setProperty("oauthBrowser", "/usr/bin/true");
+      properties.setProperty("connectTimeout", "3000");
+      SQLException error =
+          assertThrows(
+              SQLTimeoutException.class,
+              () ->
+                  DriverManager.getConnection(
+                          "jdbc:chargewire://127.0.0.1:" + server.getLocalPort(), properties)
+                      .close());
+      assertEquals("HYT01", error.getSQLState(), error.getMessage());
+      assertNull(error.getCause());
+      for (Socket socket : held) {
+        socket.close();
+      }
     }
   }
 

@@ -6,6 +6,30 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-28
+
+### Changed
+
+- **A connection that fails says why, and what to check**: the server is down or the port is wrong,
+  the host name isn't found, nothing answers in time, `useEncryption` doesn't match the server, or
+  another web server has the port. Tools that show only the innermost cause, such as DBeaver, showed
+  Java's fragment alone: `ClosedChannelException`, `UnresolvedAddressException` or
+  `EOF reached while reading`.
+- **A `tlsRootCerts`, `clientCertificate`, `clientKey` or `trustStore` file that can't be used is
+  named**, with its full path, the property that sets it, and whether it is missing, a folder or not
+  a certificate.
+- **Java's exception for these failures, and for a response the driver can't read, is attached as
+  suppressed** (`getSuppressed()`), as 2.5.1 did for TLS failures, and is no longer in the
+  `getCause()` chain. Exception types, SQLSTATEs and the start of each connection message are the
+  same, except for the message about another web server.
+
+### Fixed
+
+- **A key given in place of its file's path is no longer repeated in the error** (`clientKey` and the
+  other file properties).
+- A `clientKey` file with damaged Base64 fails with an `SQLException`, not an
+  `IllegalArgumentException`.
+
 ## [2.5.1] - 2026-12-28
 
 ### Changed

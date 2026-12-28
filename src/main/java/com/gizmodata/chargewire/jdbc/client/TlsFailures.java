@@ -32,14 +32,21 @@ final class TlsFailures {
             "TLS failure with "
                 + baseUri
                 + ": "
-                + (explanation == null ? technical : explanation + " (" + technical + ")"),
+                + (explanation == null ? technical : explanation + " [" + technical + "]"),
             "08001");
     result.addSuppressed(error);
     return result;
   }
 
-  /** Returns the explanation of a certificate the driver refused, or {@code null}. */
+  /**
+   * Returns the explanation of a certificate the driver refused, or of a server without TLS, or
+   * {@code null}.
+   */
   private static String explain(Throwable error, URI baseUri, ConnectionConfig config) {
+    if (isNotTls(error.getMessage())) {
+      return "the server answered without TLS. Check the port; if the server is meant to run without"
+          + " TLS, set useEncryption=false (the password is then sent unencrypted).";
+    }
     // Dates first: they are the innermost cause, under exceptions that also mean "not trusted".
     for (Throwable t = error; t != null; t = next(t)) {
       if (t instanceof CertificateExpiredException) {
@@ -102,6 +109,12 @@ final class TlsFailures {
     return message != null
         && (message.startsWith("No name matching ")
             || message.startsWith("No subject alternative "));
+  }
+
+  /** Nor for an answer that is no TLS record: "[Unsupported or u]nrecognized SSL message". */
+  private static boolean isNotTls(String message) {
+    return message != null
+        && message.toLowerCase(java.util.Locale.ROOT).contains("unrecognized ssl message");
   }
 
   private static Throwable next(Throwable t) {
