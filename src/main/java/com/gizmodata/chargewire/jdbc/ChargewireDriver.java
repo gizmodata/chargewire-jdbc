@@ -6,6 +6,7 @@ import com.gizmodata.chargewire.jdbc.client.IpcCompression;
 import com.gizmodata.chargewire.jdbc.client.SharedSignIns;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.Driver;
@@ -542,9 +543,21 @@ public final class ChargewireDriver implements Driver {
     return value == 0 ? null : Duration.ofMillis(value);
   }
 
-  private static Path path(Map<String, String> properties, ChargewireProperty property) {
+  /** A PEM file's text in place of its path is refused here: it may be a private key. */
+  private static Path path(Map<String, String> properties, ChargewireProperty property)
+      throws SQLException {
     String value = property.get(properties);
-    return value == null || value.isEmpty() ? null : Path.of(value);
+    if (value == null || value.isEmpty()) {
+      return null;
+    }
+    if (value.contains("-----BEGIN")) {
+      throw invalid(property, "the path of a file, not the file's text");
+    }
+    try {
+      return Path.of(value);
+    } catch (InvalidPathException e) {
+      throw invalid(property, "the path of a file");
+    }
   }
 
   /**

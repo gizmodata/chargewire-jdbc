@@ -1,24 +1,26 @@
 package com.gizmodata.chargewire.jdbc.client;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
 import java.security.spec.InvalidKeySpecException;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -69,16 +71,25 @@ final class TlsContexts {
       certificates.addAll(operatingSystemCertificates());
     }
     if (config.tlsRootCerts != null) {
-      certificates.addAll(readCertificates(config.tlsRootCerts));
+      certificates.addAll(readCertificates("tlsRootCerts", config.tlsRootCerts));
     }
     if (config.trustStore != null) {
       char[] password =
           config.trustStorePassword == null ? null : config.trustStorePassword.toCharArray();
+      String trustStore = "the trustStore file " + config.trustStore.toAbsolutePath();
       if (!Files.isRegularFile(config.trustStore)) {
         // KeyStore.getInstance(File, …) refuses this with an IllegalArgumentException.
-        throw new IOException("the trustStore " + config.trustStore + " is not a file");
+        read("trustStore", config.trustStore);
+        throw new IOException(trustStore + " is not a regular file");
       }
-      KeyStore store = KeyStore.getInstance(config.trustStore.toFile(), password);
+      KeyStore store;
+      try {
+        store = KeyStore.getInstance(config.trustStore.toFile(), password);
+      } catch (GeneralSecurityException | IOException e) {
+        // An empty file's exception has no message.
+        String reason = e.getMessage() == null ? "it is empty or cut short" : e.getMessage();
+        throw new IOException(trustStore + " cannot be opened: " + reason, e);
+      }
       for (String alias : Collections.list(store.aliases())) {
         Certificate certificate = store.getCertificate(alias);
         if (certificate instanceof X509Certificate) {
@@ -138,25 +149,61 @@ final class TlsContexts {
     return certificates;
   }
 
-  private static List<X509Certificate> readCertificates(Path file)
+  /** Reads a file, or says what is wrong with it, naming the option that names it. */
+  private static byte[] read(String option, Path file) throws IOException {
+    try {
+      if (Files.isDirectory(file)) {
+        throw new IOException("is a folder, not a file");
+      }
+      return Files.readAllBytes(file);
+    } catch (IOException e) {
+      throw unusable(option, file, e);
+    }
+  }
+
+  private static IOException unusable(String option, Path file, IOException e) {
+    String problem =
+        e instanceof NoSuchFileException
+            ? "does not exist"
+            : e instanceof AccessDeniedException
+                ? "cannot be read: check its permissions, and its folder's"
+                : e.getClass() == IOException.class && e.getMessage() != null
+                    ? e.getMessage()
+                    : "cannot be read: " + e;
+    return new IOException("the " + option + " file " + file.toAbsolutePath() + " " + problem, e);
+  }
+
+  private static List<X509Certificate> readCertificates(String option, Path file)
       throws GeneralSecurityException, IOException {
+    byte[] content = read(option, file);
     CertificateFactory factory = CertificateFactory.getInstance("X.509");
-    try (InputStream in = Files.newInputStream(file)) {
-      Collection<? extends Certificate> read = factory.generateCertificates(in);
+    try {
       List<X509Certificate> certificates = new ArrayList<>();
-      for (Certificate certificate : read) {
+      for (Certificate certificate :
+          factory.generateCertificates(new ByteArrayInputStream(content))) {
         certificates.add((X509Certificate) certificate);
       }
       if (certificates.isEmpty()) {
-        throw new GeneralSecurityException("no certificates in " + file);
+        throw new CertificateException("no certificates found");
       }
       return certificates;
+    } catch (CertificateException e) {
+      throw new GeneralSecurityException(
+          "the "
+              + option
+              + " file "
+              + file.toAbsolutePath()
+              + " cannot be read as certificates: it must be a PEM (or DER) file with nothing but"
+              + " certificates in it ["
+              + e.getMessage()
+              + "]",
+          e);
     }
   }
 
   private static KeyManager[] keyManagers(Path certificateFile, Path keyFile)
       throws GeneralSecurityException, IOException {
-    List<X509Certificate> chain = readCertificates(certificateFile);
+    List<X509Certificate> chain = readCertificates("clientCertificate", certificateFile);
     PrivateKey key = readPrivateKey(keyFile);
     KeyStore store = KeyStore.getInstance("PKCS12");
     store.load(null, null);
@@ -169,11 +216,21 @@ final class TlsContexts {
 
   /** Reads a PEM private key: PKCS#8, PKCS#1 (RSA) or SEC1 (EC), unencrypted. */
   static PrivateKey readPrivateKey(Path file) throws GeneralSecurityException, IOException {
-    String text = Files.readString(file, StandardCharsets.US_ASCII);
+    // ISO-8859-1 reads any bytes, so that a binary file gets the message below.
+    String text = new String(read("clientKey", file), StandardCharsets.ISO_8859_1);
     Matcher matcher = PEM.matcher(text);
     while (matcher.find()) {
       String label = matcher.group(1);
-      byte[] der = Base64.getMimeDecoder().decode(matcher.group(2));
+      if (!label.endsWith("PRIVATE KEY")) {
+        continue;
+      }
+      byte[] der;
+      try {
+        der = Base64.getMimeDecoder().decode(matcher.group(2));
+      } catch (IllegalArgumentException e) {
+        throw new GeneralSecurityException(
+            "the clientKey file " + file.toAbsolutePath() + " is damaged: its key is not Base64");
+      }
       switch (label) {
         case "PRIVATE KEY":
           return pkcs8(der);
@@ -189,7 +246,8 @@ final class TlsContexts {
           break;
       }
     }
-    throw new GeneralSecurityException("no PEM private key in " + file);
+    throw new GeneralSecurityException(
+        "the clientKey file " + file.toAbsolutePath() + " has no PEM private key");
   }
 
   private static PrivateKey pkcs8(byte[] der) throws GeneralSecurityException {

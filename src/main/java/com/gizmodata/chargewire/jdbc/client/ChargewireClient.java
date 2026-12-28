@@ -7,11 +7,9 @@ import com.gizmodata.chargewire.jdbc.ChargewireProblem;
 import com.gizmodata.chargewire.jdbc.ChargewireProblemException;
 import java.io.IOException;
 import java.io.InputStream;
-import java.net.ConnectException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
-import java.net.http.HttpConnectTimeoutException;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
@@ -22,7 +20,6 @@ import java.sql.SQLException;
 import java.sql.SQLInvalidAuthorizationSpecException;
 import java.sql.SQLNonTransientConnectionException;
 import java.sql.SQLTimeoutException;
-import java.sql.SQLTransientConnectionException;
 import java.time.Duration;
 import java.util.HashSet;
 import java.util.Locale;
@@ -121,6 +118,13 @@ public final class ChargewireClient implements AutoCloseable {
   private final ObjectMapper mapper = new ObjectMapper();
   private final String userAgent;
   private volatile Duration requestTimeout;
+
+  /** The server has answered a request, so its address and useEncryption are right. */
+  private volatile boolean answered;
+
+  /** The property that sets how long the client waits for answers while it connects. */
+  private String timeoutProperty = "connectTimeout";
+
   private Set<String> capabilities = Set.of();
   private String serverName;
   private String serverVersion;
@@ -161,8 +165,14 @@ public final class ChargewireClient implements AutoCloseable {
       try {
         builder.sslContext(TlsContexts.create(config));
       } catch (GeneralSecurityException | IOException e) {
-        throw new SQLNonTransientConnectionException(
-            "Cannot set up TLS: " + e.getMessage(), "08001", e);
+        // Suppressed, not the cause: tools that show the innermost cause then show this message.
+        SQLException error =
+            new SQLNonTransientConnectionException(
+                "Cannot set up TLS: "
+                    + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()),
+                "08001");
+        error.addSuppressed(e);
+        throw error;
       }
     }
     this.http = builder.build();
@@ -189,6 +199,10 @@ public final class ChargewireClient implements AutoCloseable {
     ChargewireClient client =
         new ChargewireClient(
             config, userAgent, requestTimeout != null ? requestTimeout : config.connectTimeout);
+    if (requestTimeout != null
+        && (config.connectTimeout == null || requestTimeout.compareTo(config.connectTimeout) < 0)) {
+      client.timeoutProperty = "networkTimeout";
+    }
     try {
       client.discover();
       if (client.serverStopped) {
@@ -347,7 +361,7 @@ public final class ChargewireClient implements AutoCloseable {
       Dialect fallback = config.fallback;
       ChargewireProblem problem = ChargewireProblem.of(e);
       if (fallback == null || problem == null || problem.status() != 404) {
-        throw e;
+        throw notAServer(e, problem);
       }
       URI fallbackUri = baseUri.resolve(fallback.root());
       JsonNode doc;
@@ -355,15 +369,39 @@ public final class ChargewireClient implements AutoCloseable {
         doc =
             json(send(timedDiscovery(fallbackUri, times), timed(times), true, false), "discovery");
       } catch (SQLException ignored) {
-        throw e;
+        throw notAServer(e, problem);
       }
       if (!fallback.protocol().equals(doc.path("protocol").asText())) {
-        throw e;
+        throw notAServer(e, problem);
       }
       baseUri = fallbackUri;
       dialect = fallback;
       return doc;
     }
+  }
+
+  /** Says what an error page in place of discovery means; any other error stays as it is. */
+  private SQLException notAServer(SQLException error, ChargewireProblem problem) {
+    if (problem == null || !ChargewireProblem.CLIENT_HTTP_ERROR.equals(problem.code())) {
+      return error;
+    }
+    String answer =
+        problem.detail() != null
+            ? problem.detail()
+            : problem.title() != null ? problem.title() : "HTTP " + problem.status();
+    // In the problem itself, not a note after it, so that the innermost exception says it too.
+    return SqlErrors.toSqlException(
+        new ChargewireProblem(
+            problem.status(),
+            problem.code(),
+            problem.title(),
+            baseUri
+                + " answered, but not as a Chargewire server does. Check the host and port, and any"
+                + " proxy in front of the server: "
+                + answer,
+            problem.sqlState(),
+            problem.requestId(),
+            null));
   }
 
   /** The discovery request, noting in {@code times[0]} when it goes out. */
@@ -633,7 +671,8 @@ public final class ChargewireClient implements AutoCloseable {
         // (the token is handed out once).
         response = http.send(postJson(target, poll).build(), handlerBytes());
       } catch (HttpTimeoutException e) {
-        throw new SQLTimeoutException("Timed out waiting for the server's response", "HYT01", e);
+        // One on a new connection too: the server has answered before.
+        throw ConnectionFailures.noAnswer(e, baseUri, "");
       } catch (IOException e) {
         throw connectionError(e);
       } catch (InterruptedException e) {
@@ -1789,11 +1828,8 @@ public final class ChargewireClient implements AutoCloseable {
       HttpResponse<T> response;
       try {
         response = http.send(request.build(), handler);
-      } catch (HttpConnectTimeoutException e) {
-        throw new SQLNonTransientConnectionException(
-            "Timed out connecting to " + baseUri, "08001", e);
       } catch (HttpTimeoutException e) {
-        throw new SQLTimeoutException("Timed out waiting for the server's response", "HYT01", e);
+        throw connectionError(e);
       } catch (IOException e) {
         if (retryable
             && attempt < config.maxAttempts
@@ -1810,6 +1846,7 @@ public final class ChargewireClient implements AutoCloseable {
         Thread.currentThread().interrupt();
         throw new SQLException("Interrupted while waiting for the server", "HY008", e);
       }
+      answered = true;
       int status = response.statusCode();
       if (status < 400) {
         return response;
@@ -1931,15 +1968,10 @@ public final class ChargewireClient implements AutoCloseable {
       refusal.addSuppressed(e);
       return refusal;
     }
-    if (e instanceof ConnectException) {
-      return new SQLNonTransientConnectionException(
-          "Cannot connect to " + baseUri + ": " + message, "08001", e);
-    }
     if (e instanceof SSLException) {
       return TlsFailures.toSqlException((SSLException) e, baseUri, config);
     }
-    return new SQLTransientConnectionException(
-        "Connection to " + baseUri + " failed: " + message, "08006", e);
+    return ConnectionFailures.toSqlException(e, baseUri, config, answered, timeoutProperty);
   }
 
   /**
@@ -2077,6 +2109,16 @@ public final class ChargewireClient implements AutoCloseable {
       }
       return node;
     } catch (IOException e) {
+      if ("discovery".equals(what)) {
+        throw SqlErrors.protocolError(
+            baseUri
+                + " answered, but not as a Chargewire server does (its answer is not a JSON object); another"
+                + " web server may be using that port. Check the host and port"
+                + (config.useEncryption
+                    ? "."
+                    : "; if the server uses TLS, set useEncryption=true."),
+            e);
+      }
       throw SqlErrors.protocolError(
           "The server's " + what + " response is not valid JSON: " + e.getMessage(), e);
     }
