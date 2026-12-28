@@ -1936,8 +1936,7 @@ public final class ChargewireClient implements AutoCloseable {
           "Cannot connect to " + baseUri + ": " + message, "08001", e);
     }
     if (e instanceof SSLException) {
-      return new SQLNonTransientConnectionException(
-          "TLS failure with " + baseUri + ": " + message, "08001", e);
+      return TlsFailures.toSqlException((SSLException) e, baseUri, config);
     }
     return new SQLTransientConnectionException(
         "Connection to " + baseUri + " failed: " + message, "08006", e);

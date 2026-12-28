@@ -26,7 +26,7 @@ plain HTTP, with results and parameters as Apache Arrow IPC streams. It is gener
 any server that implements the Chargewire spec, and is tested against the reference server,
 `chargewire-duckdb`, and [Hardcharger](https://github.com/gizmodata/hardcharger).
 
-**Driver version: 2.5.0**, for Chargewire protocol 1 (Chargewire specification 2.5.0). It works with
+**Driver version: 2.5.1**, for Chargewire protocol 1 (Chargewire specification 2.5.0). It works with
 servers on either side of the protocol's rename.
 
 - JDBC 4.2 driver, registered with `DriverManager` and `ServiceLoader`
@@ -46,14 +46,14 @@ Maven:
 <dependency>
   <groupId>com.gizmodata</groupId>
   <artifactId>chargewire-jdbc</artifactId>
-  <version>2.5.0</version>
+  <version>2.5.1</version>
 </dependency>
 ```
 
 Gradle:
 
 ```groovy
-implementation 'com.gizmodata:chargewire-jdbc:2.5.0'
+implementation 'com.gizmodata:chargewire-jdbc:2.5.1'
 ```
 
 The artifact is the standalone jar, with Arrow, Jackson and the rest relocated inside it, so it
@@ -591,7 +591,10 @@ A code the driver does not know maps by its HTTP status. Failures the driver fin
 codes that begin with `client_`: `client_http_error` (an error response that is not a problem
 document, such as a proxy's page) and `client_protocol_error` (SQLSTATE `08P01`, a response that
 breaks the protocol). A TLS handshake the server refuses with the alert `certificate_required` or
-`certificate_revoked` is reported as that code (SQLSTATE `28000`). `server_resuming` reaches the
+`certificate_revoked` is reported as that code (SQLSTATE `28000`). A server certificate the driver
+refuses fails with SQLSTATE `08001` and a message that says whether it is untrusted, expired, not
+valid yet or for another name, and which option helps; Java's own exception is attached as
+suppressed (`getSuppressed()`), not as the cause. `server_resuming` reaches the
 application only after `resumeTimeout` (see [A server that is resuming](#-a-server-that-is-resuming)).
 
 ## 🦫 DBeaver and other tools
